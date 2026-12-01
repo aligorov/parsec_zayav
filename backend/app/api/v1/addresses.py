@@ -1,0 +1,197 @@
+from __future__ import annotations
+
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.dependencies import get_current_ui_user
+from app.core.database import get_db
+from app.models.address import AddressCache
+from app.schemas.addresses import (
+    AddressCacheOut,
+    AddressCacheUpsertIn,
+    AddressSuggestOut,
+    AddressTestRequest,
+    AddressTestResponse,
+)
+from app.services.address.dadata_client import suggest_addresses
+from app.services.address.engine import resolve_address, upsert_address_cache
+from app.services.address.fias_public_client import suggest_via_fias_public
+from app.services.address.preprocessor import preprocess_address
+from app.services.settings_service import get_setting_group
+
+router = APIRouter(
+    prefix="/addresses", tags=["Адреса ФИАС/ГАР"], dependencies=[Depends(get_current_ui_user)]
+)
+
+
+@router.get(
+    "/suggest",
+    response_model=list[AddressSuggestOut],
+    summary="Подсказки адресов (кэш + ФИАС ФНС + DaData)",
+    description="Ищет эталонные адреса в локальном кэше `address_cache`, бесплатном публичном ФИАС/ГАР ФНС (`fias.nalog.ru`) и DaData.",
+)
+async def autocomplete_address(
+    q: str = Query(..., min_length=3, max_length=300, description="Строка поиска адреса"),
+    count: int = Query(default=6, ge=1, le=15, description="Максимум вариантов (1..15)"),
+    db: AsyncSession = Depends(get_db),
+) -> list[AddressSuggestOut]:
+    results: list[AddressSuggestOut] = []
+    # First return fast verified matches from local address_cache
+    pat = f"%{q.strip()}%"
+    cached = (
+        await db.execute(
+            select(AddressCache)
+            .where(
+                AddressCache.is_verified.is_(True),
+                AddressCache.normalized_address.ilike(pat),
+            )
+            .order_by(AddressCache.hit_count.desc())
+            .limit(3)
+        )
+    ).scalars().all()
+    seen_vals: set[str] = set()
+    for c in cached:
+        seen_vals.add(c.normalized_address)
+        results.append(
+            AddressSuggestOut(
+                value=c.normalized_address,
+                short_value=c.normalized_address,
+                fias_id=c.fias_id,
+                postal_code=c.postal_code,
+                oktmo=c.oktmo,
+                okato=c.okato,
+                fias_details=c.bsp_json or {},
+                source="cache",
+            )
+        )
+
+    addr_cfg = await get_setting_group(db, "address")
+    use_fias_public = bool(addr_cfg.get("use_fias_public_api", True))
+    if use_fias_public and len(results) < count:
+        try:
+            fias_items = await suggest_via_fias_public(q, count=count)
+        except Exception:
+            fias_items = []
+        for item in fias_items:
+            val = item.get("value") or ""
+            if not val or val in seen_vals:
+                continue
+            seen_vals.add(val)
+            results.append(
+                AddressSuggestOut(
+                    value=val,
+                    short_value=item.get("short_value") or val,
+                    fias_id=item.get("fias_id"),
+                    postal_code=item.get("postal_code"),
+                    oktmo=item.get("oktmo"),
+                    okato=item.get("okato"),
+                    fias_details=item.get("fias_details") or {},
+                    source="fias_public",
+                )
+            )
+
+    dadata_mode = str(addr_cfg.get("dadata_mode", "suggest_ui_only"))
+    daily_limit = int(addr_cfg.get("dadata_daily_limit", 10000))
+    if dadata_mode != "disabled" and len(results) < count:
+        dadata_items = await suggest_addresses(db, q, count=count, daily_limit=daily_limit)
+        for item in dadata_items:
+            if item["value"] in seen_vals:
+                continue
+            seen_vals.add(item["value"])
+            results.append(
+                AddressSuggestOut(
+                    value=item["value"],
+                    short_value=item["short_value"],
+                    fias_id=item["fias_id"],
+                    postal_code=item["postal_code"],
+                    oktmo=item["oktmo"],
+                    okato=item["okato"],
+                    fias_details=item["fias_details"],
+                    source="dadata_suggest",
+                )
+            )
+    return results[:count]
+
+
+@router.post(
+    "/test",
+    response_model=AddressTestResponse,
+    summary="Тест нормализации и ФИАС-движка",
+    description="Очищает строку от ПДн (152-ФЗ), дополняет город/регион, приводит сокращения к стандарту 1С (`г.о.`, `м.р-н`, `вн.тер.г.`, `м.о.`, `г.п.`, `с.п.`), проверяет ФИАС и формирует `BSPAddressDTO`.",
+)
+async def test_address_engine(
+    payload: AddressTestRequest, db: AsyncSession = Depends(get_db)
+) -> AddressTestResponse:
+    pre = preprocess_address(payload.raw_address)
+    res = await resolve_address(db, payload.raw_address)
+    return AddressTestResponse(
+        raw_address=payload.raw_address,
+        cleaned_address=res.cleaned_address or pre.cleaned_full,
+        street_norm=pre.street_norm,
+        house_num=pre.house_num,
+        corpus=pre.corpus,
+        building=pre.building,
+        flat=pre.flat,
+        canonical_key=pre.canonical_key,
+        normalized_address=res.normalized_address,
+        confidence=res.confidence,
+        source=res.source,
+        needs_review=res.needs_review,
+        fias_id=res.fias_id,
+        postal_code=res.postal_code,
+        extracted_comment=res.extracted_comment,
+        issues=res.issues,
+        bsp_address=res.bsp_address,
+    )
+
+
+@router.get("/cache", response_model=list[AddressCacheOut], summary="Просмотр локального кэша адресов")
+async def list_cache(
+    q: str | None = Query(default=None, description="Фильтр по строке адреса"),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    db: AsyncSession = Depends(get_db),
+) -> list[AddressCacheOut]:
+    stmt = select(AddressCache).order_by(AddressCache.hit_count.desc(), AddressCache.updated_at.desc())
+    if q and q.strip():
+        pat = f"%{q.strip()}%"
+        stmt = stmt.where(
+            AddressCache.normalized_address.ilike(pat) | AddressCache.raw_sample.ilike(pat)
+        )
+    rows = (await db.execute(stmt.offset(offset).limit(limit))).scalars().all()
+    return [AddressCacheOut.model_validate(r) for r in rows]
+
+
+@router.post("/cache", response_model=AddressCacheOut, summary="Добавить или обновить эталон адреса в кэше")
+async def upsert_cache(
+    payload: AddressCacheUpsertIn, db: AsyncSession = Depends(get_db)
+) -> AddressCacheOut:
+    entry = await upsert_address_cache(
+        db,
+        raw_address=payload.raw_sample,
+        normalized_address=payload.normalized_address,
+        source="manual",
+        confidence=1.0 if payload.is_verified else 0.7,
+        is_verified=payload.is_verified,
+        fias_id=payload.fias_id,
+        postal_code=payload.postal_code,
+        oktmo=payload.oktmo,
+        okato=payload.okato,
+        fias_details=payload.fias_details,
+    )
+    await db.commit()
+    await db.refresh(entry)
+    return AddressCacheOut.model_validate(entry)
+
+
+@router.delete("/cache/{entry_id}", summary="Удалить запись из кэша адресов")
+async def delete_cache_entry(entry_id: UUID, db: AsyncSession = Depends(get_db)) -> dict[str, str]:
+    entry = await db.get(AddressCache, entry_id)
+    if not entry:
+        raise HTTPException(status_code=404, detail="Запись кэша не найдена")
+    await db.delete(entry)
+    await db.commit()
+    return {"status": "deleted"}

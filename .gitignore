@@ -1,0 +1,29 @@
+# Never commit .env files or plaintext secrets
+.env
+.env.*
+secrets/
+!secrets.enc.yaml.example
+
+# Runtime data & local volumes
+storage/
+pgdata/
+backups/
+docker-compose.override.yml
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+
+# OS / IDE
+.DS_Store
+.idea/
+.vscode/

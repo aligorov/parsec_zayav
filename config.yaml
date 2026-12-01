@@ -1,0 +1,34 @@
+# Базовая инфраструктурная конфигурация (НЕ содержит секретов и .env).
+# Пароли и ключи читаются исключительно из /run/secrets/* (Docker Secrets).
+# Динамические рабочие настройки (IMAP, пороги адресов, лимиты DaData, OCR) хранятся в PostgreSQL и управляются из Web UI.
+
+app:
+  name: "GK Zayavka Parser"
+  version: "1.0.0"
+  log_level: "INFO"
+  secrets_dir: "/run/secrets"
+  storage_dir: "/var/lib/gk_zayavka/storage"
+  max_upload_mb: 35
+
+database:
+  host: "postgres"
+  port: 5432
+  name: "gk_zayavka"
+  user: "gk_app"
+  pool_size: 10
+  max_overflow: 10
+
+workers:
+  imap_default_poll_sec: 30
+  job_poll_sec: 2
+  max_job_attempts: 3
+  stale_lock_minutes: 15
+  ocr_dpi: 200
+
+security:
+  ui_username: "admin"
+  token_ttl_minutes: 720
+  cors_origins:
+    - "http://localhost"
+    - "http://localhost:8080"
+    - "http://localhost:5173"

@@ -1,0 +1,133 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: gk_zayavka
+      POSTGRES_USER: gk_app
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+    secrets:
+      - db_password
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./infra/postgres/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U gk_app -d gk_zayavka"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+    networks:
+      - internal
+
+  api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      target: api
+    restart: unless-stopped
+    environment:
+      CONFIG_PATH: /app/config.yaml
+    command: ["/app/entrypoint-api.sh"]
+    secrets:
+      - db_password
+      - imap_password
+      - dadata_api_key
+      - dadata_secret_key
+      - onec_api_key
+      - ui_secret_key
+      - ui_admin_password
+    volumes:
+      - ./config.yaml:/app/config.yaml:ro
+      - app_storage:/var/lib/gk_zayavka/storage
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    networks:
+      - internal
+
+  imap_ingestor:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      target: api
+    restart: unless-stopped
+    environment:
+      CONFIG_PATH: /app/config.yaml
+    command: ["python", "-m", "app.workers.imap_ingestor"]
+    secrets:
+      - db_password
+      - imap_password
+    volumes:
+      - ./config.yaml:/app/config.yaml:ro
+      - app_storage:/var/lib/gk_zayavka/storage
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - internal
+
+  parser_worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      target: worker
+    restart: unless-stopped
+    mem_limit: 2g
+    environment:
+      CONFIG_PATH: /app/config.yaml
+    command: ["python", "-m", "app.workers.parser_worker"]
+    secrets:
+      - db_password
+      - dadata_api_key
+      - dadata_secret_key
+    volumes:
+      - ./config.yaml:/app/config.yaml:ro
+      - app_storage:/var/lib/gk_zayavka/storage
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - internal
+
+  proxy:
+    build:
+      context: .
+      dockerfile: infra/nginx/Dockerfile
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:80"
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - internal
+
+secrets:
+  db_password:
+    file: ./secrets/db_password
+  imap_password:
+    file: ./secrets/imap_password
+  dadata_api_key:
+    file: ./secrets/dadata_api_key
+  dadata_secret_key:
+    file: ./secrets/dadata_secret_key
+  onec_api_key:
+    file: ./secrets/onec_api_key
+  ui_secret_key:
+    file: ./secrets/ui_secret_key
+  ui_admin_password:
+    file: ./secrets/ui_admin_password
+
+volumes:
+  pg_data:
+  app_storage:
+
+networks:
+  internal:
+    driver: bridge

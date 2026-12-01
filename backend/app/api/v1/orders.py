@@ -1,0 +1,482 @@
+from __future__ import annotations
+
+from pathlib import Path
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile, status
+from fastapi.responses import FileResponse
+from sqlalchemy import func, select, text
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
+
+from app.api.dependencies import get_current_ui_user
+from app.core.database import get_db
+from app.models.job import ProcessingJob
+from app.models.mail import Attachment
+from app.models.order import Order
+from app.schemas.orders import OneCOrderDTO, OrderDetailOut, OrderItemOut, OrderReviewUpdate, OrderSummaryOut
+from app.services.address.enricher import resolve_stored_issues
+from app.services.onec_service import _to_onec_dto
+from app.services.order_filters import OrderFilterParams, query_orders_with_filters
+from app.services.order_service import (
+    apply_manual_review,
+    export_order_to_xlsx_bytes,
+    export_orders_to_canonical_csv_bytes,
+    export_orders_to_canonical_xlsx_bytes,
+    process_attachment_to_order,
+)
+from app.services.parsers.detector import detect_file_format
+from app.services.storage_service import save_bytes_to_storage
+
+router = APIRouter(prefix="/orders", tags=["Заявки"], dependencies=[Depends(get_current_ui_user)])
+
+
+def _order_to_summary(order: Order, items_count: int) -> OrderSummaryOut:
+    details = order.fias_details or {}
+    origin_issues = (
+        resolve_stored_issues(
+            raw_address=order.origin_raw_address,
+            normalized_address=order.origin_normalized_address,
+            postal_code=order.origin_postal_code,
+            fias_id=order.origin_fias_id,
+            fias_details=details,
+            details_key="origin_validation_issues",
+        )
+        if (order.origin_raw_address or order.origin_normalized_address)
+        else []
+    )
+    dest_issues = (
+        resolve_stored_issues(
+            raw_address=order.raw_address,
+            normalized_address=order.normalized_address,
+            postal_code=order.postal_code,
+            fias_id=order.fias_id,
+            fias_details=details,
+        )
+        if (order.raw_address or order.normalized_address)
+        else ["Адрес разгрузки не заполнен"]
+    )
+    return OrderSummaryOut(
+        id=order.id,
+        order_guid=order.id,
+        sync_seq=order.sync_seq,
+        attachment_id=order.attachment_id,
+        status=order.status,
+        onec_status=order.onec_status,
+        onec_guid=order.onec_guid,
+        onec_number=order.onec_number,
+        onec_error=order.onec_error,
+        order_number=order.order_number,
+        order_date=order.order_date,
+        sender_email=order.sender_email,
+        subject=order.subject,
+        counterparty_inn=order.counterparty_inn,
+        counterparty_name=order.counterparty_name,
+        origin_raw_address=order.origin_raw_address,
+        origin_normalized_address=order.origin_normalized_address,
+        origin_confidence=float(order.origin_confidence or 0.0),
+        origin_fias_id=order.origin_fias_id,
+        raw_address=order.raw_address,
+        normalized_address=order.normalized_address,
+        address_confidence=float(order.address_confidence or 0.0),
+        address_source=order.address_source,
+        fias_id=order.fias_id,
+        postal_code=order.postal_code,
+        origin_issues=origin_issues,
+        dest_issues=dest_issues,
+        items_count=items_count,
+        created_at=order.created_at,
+        updated_at=order.updated_at,
+    )
+
+
+@router.get("/stats", summary="Сводная статистика по заявкам и очереди задач")
+async def orders_stats(db: AsyncSession = Depends(get_db)) -> dict:
+    order_rows = (
+        await db.execute(select(Order.status, func.count(Order.id)).group_by(Order.status))
+    ).all()
+    job_rows = (
+        await db.execute(
+            select(ProcessingJob.status, func.count(ProcessingJob.id)).group_by(ProcessingJob.status)
+        )
+    ).all()
+    quarantine_jobs = (
+        await db.execute(
+            select(ProcessingJob)
+            .where(ProcessingJob.status == "quarantine")
+            .order_by(ProcessingJob.updated_at.desc())
+            .limit(20)
+        )
+    ).scalars().all()
+    return {
+        "orders_by_status": {s: c for s, c in order_rows},
+        "jobs_by_status": {s: c for s, c in job_rows},
+        "quarantine": [
+            {
+                "id": str(j.id),
+                "attachment_id": str(j.attachment_id),
+                "attempts": j.attempts,
+                "last_error": j.last_error,
+                "updated_at": j.updated_at.isoformat() if j.updated_at else None,
+            }
+            for j in quarantine_jobs
+        ],
+    }
+
+
+def _filter_params(
+    q: str | None = Query(default=None, description="Общий текстовый поиск (номер, контрагент, ИНН, адрес, email)"),
+    order_guid: UUID | None = Query(default=None, description="Отбор по GUID заявки (`order_guid`)"),
+    row_guid: UUID | None = Query(default=None, description="Отбор по GUID табличной строки (`row_guid`)"),
+    inn: str | None = Query(default=None, description="ИНН заказчика"),
+    departure_date: str | None = Query(default=None, description="Дата отгрузки (`ДД.ММ.ГГГГ` или `YYYY-MM-DD`)"),
+    departure_date_from: str | None = Query(default=None, description="Дата отгрузки с (`ДД.ММ.ГГГГ` или `YYYY-MM-DD`)"),
+    departure_date_to: str | None = Query(default=None, description="Дата отгрузки по (`ДД.ММ.ГГГГ` или `YYYY-MM-DD`)"),
+    address: str | None = Query(default=None, description="Адрес отправления или разгрузки"),
+    origin_address: str | None = Query(default=None, description="Адрес отправления"),
+    dest_address: str | None = Query(default=None, description="Адрес разгрузки"),
+) -> OrderFilterParams:
+    return OrderFilterParams(
+        q=q,
+        order_guid=order_guid,
+        row_guid=row_guid,
+        inn=inn,
+        departure_date=departure_date,
+        departure_date_from=departure_date_from,
+        departure_date_to=departure_date_to,
+        address=address,
+        origin_address=origin_address,
+        dest_address=dest_address,
+    )
+
+
+@router.get(
+    "/export-canonical.xlsx",
+    summary="Массовая выгрузка в эталонный Excel (.xlsx)",
+    description="Выгружает отобранные по фильтрам заявки в эталонном 15-колоночном формате (при `include_guids=true` добавляются `order_guid` и `row_guid`).",
+)
+async def export_bulk_canonical_xlsx(
+    status_filter: str | None = Query(default=None, alias="status", description="Фильтр по статусу заявки"),
+    include_guids: bool = Query(default=False, description="Включать колонки GUID заявки и GUID строки"),
+    filters: OrderFilterParams = Depends(_filter_params),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    stmt = select(Order).options(selectinload(Order.items)).order_by(Order.created_at.desc())
+    if status_filter:
+        stmt = stmt.where(Order.status == status_filter)
+    orders = await query_orders_with_filters(db, stmt, filters, offset=0, limit=500)
+    data = export_orders_to_canonical_xlsx_bytes([(o, o.items) for o in orders], include_guids=include_guids)
+    return Response(
+        content=data,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": 'attachment; filename="canonical_orders.xlsx"'},
+    )
+
+
+@router.get(
+    "/export-canonical.csv",
+    summary="Массовая выгрузка в эталонный CSV",
+    description="Выгружает отобранные заявки в CSV (UTF-8 с BOM) с эталонной 2-строчной шапкой.",
+)
+async def export_bulk_canonical_csv(
+    status_filter: str | None = Query(default=None, alias="status", description="Фильтр по статусу заявки"),
+    include_guids: bool = Query(default=False, description="Включать колонки GUID заявки и GUID строки"),
+    filters: OrderFilterParams = Depends(_filter_params),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    stmt = select(Order).options(selectinload(Order.items)).order_by(Order.created_at.desc())
+    if status_filter:
+        stmt = stmt.where(Order.status == status_filter)
+    orders = await query_orders_with_filters(db, stmt, filters, offset=0, limit=500)
+    data = export_orders_to_canonical_csv_bytes([(o, o.items) for o in orders], include_guids=include_guids)
+    return Response(
+        content=data,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="canonical_orders.csv"'},
+    )
+
+
+@router.get(
+    "",
+    response_model=list[OrderSummaryOut],
+    summary="Список заявок с фильтрами",
+    description="Возвращает перечень заявок с фильтрацией по статусу, ИНН, дате отгрузки, адресам и GUID.",
+)
+async def list_orders(
+    status_filter: str | None = Query(default=None, alias="status", description="Статус заявки (`needs_review`, `ready_for_1c`, `synced_to_1c`, `error_1c`)"),
+    filters: OrderFilterParams = Depends(_filter_params),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    db: AsyncSession = Depends(get_db),
+) -> list[OrderSummaryOut]:
+    stmt = select(Order).options(selectinload(Order.items)).order_by(Order.created_at.desc())
+    if status_filter:
+        stmt = stmt.where(Order.status == status_filter)
+    rows = await query_orders_with_filters(db, stmt, filters, offset=offset, limit=limit)
+    return [_order_to_summary(o, len(o.items)) for o in rows]
+
+
+@router.post(
+    "/upload",
+    status_code=status.HTTP_201_CREATED,
+    summary="Загрузить файл заявки вручную",
+    description="Принимает `.xls`, `.xlsx`, `.pdf`, `.csv`, `.html`, `.xml`. По умолчанию ставит в очередь воркера (`parser_worker`); при `process_now=true` разбирает синхронно.",
+)
+async def upload_order_file(
+    file: UploadFile = File(...),
+    process_now: bool = Query(default=False, description="Если true — разобрать синхронно (для быстрой отладки)"),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    raw_bytes = await file.read()
+    filename = file.filename or "upload.bin"
+    try:
+        path, digest = save_bytes_to_storage(raw_bytes, filename, subdir="manual")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    detected_fmt = detect_file_format(path, filename)
+    att = Attachment(
+        filename=filename,
+        detected_format=detected_fmt,
+        sha256=digest,
+        file_size=len(raw_bytes),
+        storage_path=str(path),
+        source_type="manual_upload",
+    )
+    db.add(att)
+    await db.flush()
+
+    if process_now:
+        job = ProcessingJob(attachment_id=att.id, status="done", attempts=1)
+        db.add(job)
+        await db.commit()
+        order = await process_attachment_to_order(db, att.id)
+        return {
+            "attachment_id": str(att.id),
+            "job_id": str(job.id),
+            "order_id": str(order.id),
+            "status": order.status,
+            "detected_format": att.detected_format,
+        }
+
+    job = ProcessingJob(attachment_id=att.id, status="pending")
+    db.add(job)
+    await db.commit()
+    if db.bind and db.bind.dialect.name == "postgresql":
+        await db.execute(text("SELECT pg_notify('jobs_available', :jid)"), {"jid": str(job.id)})
+        await db.commit()
+
+    return {
+        "attachment_id": str(att.id),
+        "job_id": str(job.id),
+        "order_id": None,
+        "status": "queued",
+        "detected_format": detected_fmt,
+    }
+
+
+@router.get("/{order_id}", response_model=OrderDetailOut, summary="Карточка заявки и табличные строки")
+async def get_order(order_id: UUID, db: AsyncSession = Depends(get_db)) -> OrderDetailOut:
+    stmt = select(Order).options(selectinload(Order.items)).where(Order.id == order_id)
+    order = (await db.execute(stmt)).scalar_one_or_none()
+    if not order:
+        raise HTTPException(status_code=404, detail="Заявка не найдена")
+    att = await db.get(Attachment, order.attachment_id)
+    return OrderDetailOut(
+        **_order_to_summary(order, len(order.items)).model_dump(),
+        profile_id=order.profile_id,
+        delivery_comment=order.delivery_comment,
+        cleaned_address=order.cleaned_address,
+        origin_source=order.origin_source,
+        origin_postal_code=order.origin_postal_code,
+        origin_bsp_address=order.origin_bsp_address or {},
+        gar_object_id=order.gar_object_id,
+        oktmo=order.oktmo,
+        okato=order.okato,
+        fias_details=order.fias_details or {},
+        bsp_address=order.bsp_address or {},
+        preview_data=order.preview_data or {},
+        parse_warnings=order.parse_warnings or [],
+        detected_format=att.detected_format if att else "unknown",
+        filename=att.filename if att else "",
+        items=[
+            OrderItemOut(
+                id=it.id,
+                row_guid=it.id,
+                line_no=it.line_no,
+                customer_inn=it.customer_inn,
+                row_num_raw=it.row_num_raw,
+                document_number=it.document_number,
+                transport_type=it.transport_type,
+                origin_raw_address=it.origin_raw_address,
+                origin_normalized_address=it.origin_normalized_address,
+                origin_confidence=it.origin_confidence,
+                origin_source=it.origin_source,
+                origin_fias_id=it.origin_fias_id,
+                origin_postal_code=it.origin_postal_code,
+                origin_fias_details=it.origin_fias_details or {},
+                origin_bsp_address=it.origin_bsp_address or {},
+                origin_issues=resolve_stored_issues(
+                    raw_address=it.origin_raw_address,
+                    normalized_address=it.origin_normalized_address,
+                    postal_code=it.origin_postal_code,
+                    fias_id=it.origin_fias_id,
+                    fias_details=it.origin_fias_details or {},
+                ) if (it.origin_raw_address or it.origin_normalized_address) else [],
+                departure_date=it.departure_date,
+                consignee=it.consignee,
+                raw_address=it.raw_address,
+                normalized_address=it.normalized_address,
+                address_confidence=it.address_confidence,
+                dest_source=it.dest_source,
+                fias_id=it.fias_id,
+                dest_postal_code=it.dest_postal_code,
+                dest_fias_details=it.dest_fias_details or {},
+                bsp_address=it.bsp_address or {},
+                dest_issues=resolve_stored_issues(
+                    raw_address=it.raw_address,
+                    normalized_address=it.normalized_address,
+                    postal_code=it.dest_postal_code,
+                    fias_id=it.fias_id,
+                    fias_details=it.dest_fias_details or {},
+                ) if (it.raw_address or it.normalized_address) else [],
+                arrival_date=it.arrival_date,
+                pallets=float(it.pallets) if it.pallets is not None else None,
+                weight_kg=float(it.weight_kg) if it.weight_kg is not None else None,
+                volume_m3=float(it.volume_m3) if it.volume_m3 is not None else None,
+                temperature_regime=it.temperature_regime,
+                cost=float(it.cost) if it.cost is not None else None,
+                comment=it.comment,
+                article=it.article,
+                name=it.name,
+                unit=it.unit,
+                quantity=float(it.quantity) if it.quantity is not None else None,
+                price=float(it.price) if it.price is not None else None,
+                total=float(it.total) if it.total is not None else None,
+            )
+            for it in order.items
+        ],
+    )
+
+
+@router.patch("/{order_id}/review", response_model=OrderDetailOut, summary="Сохранить правки оператора и утвердить для 1С")
+async def review_order(
+    order_id: UUID,
+    patch: OrderReviewUpdate,
+    db: AsyncSession = Depends(get_db),
+) -> OrderDetailOut:
+    stmt = select(Order).options(selectinload(Order.items)).where(Order.id == order_id)
+    order = (await db.execute(stmt)).scalar_one_or_none()
+    if not order:
+        raise HTTPException(status_code=404, detail="Заявка не найдена")
+    await apply_manual_review(db, order, patch)
+    return await get_order(order_id, db)
+
+
+@router.post("/{order_id}/reparse", response_model=OrderDetailOut, summary="Перепарсить заявку (включая OCR для PDF через worker)")
+async def reparse_order(order_id: UUID, db: AsyncSession = Depends(get_db)) -> OrderDetailOut:
+    import asyncio
+    from app.core.database import get_session_factory
+
+    order = await db.get(Order, order_id)
+    if not order:
+        raise HTTPException(status_code=404, detail="Заявка не найдена")
+    att = await db.get(Attachment, order.attachment_id)
+    if att and att.detected_format == "pdf":
+        # Скан-PDF требуют RapidOCR/Tesseract, установленных в контейнере parser_worker
+        job = ProcessingJob(attachment_id=att.id, status="pending")
+        db.add(job)
+        await db.commit()
+        if db.bind and db.bind.dialect.name == "postgresql":
+            await db.execute(text("SELECT pg_notify('jobs_available', :jid)"), {"jid": str(job.id)})
+            await db.commit()
+        poll_factory = get_session_factory()
+        for _ in range(50):
+            await asyncio.sleep(0.5)
+            async with poll_factory() as poll_db:
+                status_val = (
+                    await poll_db.execute(select(ProcessingJob.status).where(ProcessingJob.id == job.id))
+                ).scalar_one_or_none()
+                if status_val in ("done", "quarantine"):
+                    break
+        await db.rollback()
+        db.expire_all()
+        return await get_order(order_id, db)
+
+    await process_attachment_to_order(db, order.attachment_id, existing_order_id=order.id)
+    return await get_order(order_id, db)
+
+
+@router.post("/{order_id}/reject", response_model=OrderDetailOut, summary="Отклонить заявку")
+async def reject_order(order_id: UUID, db: AsyncSession = Depends(get_db)) -> OrderDetailOut:
+    order = await db.get(Order, order_id)
+    if not order:
+        raise HTTPException(status_code=404, detail="Заявка не найдена")
+    order.status = "rejected"
+    await db.commit()
+    return await get_order(order_id, db)
+
+
+@router.get("/{order_id}/file", summary="Скачать/открыть исходный файл заявки")
+async def download_original_file(order_id: UUID, db: AsyncSession = Depends(get_db)):
+    order = await db.get(Order, order_id)
+    if not order:
+        raise HTTPException(status_code=404, detail="Заявка не найдена")
+    att = await db.get(Attachment, order.attachment_id)
+    if not att:
+        raise HTTPException(status_code=404, detail="Файл вложения не найден")
+    path = Path(att.storage_path)
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Файл отсутствует на диске")
+    media_type = "application/pdf" if att.detected_format == "pdf" else "application/octet-stream"
+    return FileResponse(
+        path=path,
+        media_type=media_type,
+        filename=att.filename,
+        content_disposition_type="inline" if att.detected_format == "pdf" else "attachment",
+    )
+
+
+@router.get("/{order_id}/export.xlsx", summary="Выгрузить одну заявку в эталонный .XLSX")
+async def export_order_xlsx(
+    order_id: UUID,
+    include_guids: bool = Query(default=False),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    stmt = select(Order).options(selectinload(Order.items)).where(Order.id == order_id)
+    order = (await db.execute(stmt)).scalar_one_or_none()
+    if not order:
+        raise HTTPException(status_code=404, detail="Заявка не найдена")
+    data = export_order_to_xlsx_bytes(order, order.items, include_guids=include_guids)
+    return Response(
+        content=data,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="canonical_{order_id}.xlsx"'},
+    )
+
+
+@router.get("/{order_id}/export.csv", summary="Выгрузить одну заявку в эталонный .CSV")
+async def export_order_csv(
+    order_id: UUID,
+    include_guids: bool = Query(default=False),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    stmt = select(Order).options(selectinload(Order.items)).where(Order.id == order_id)
+    order = (await db.execute(stmt)).scalar_one_or_none()
+    if not order:
+        raise HTTPException(status_code=404, detail="Заявка не найдена")
+    data = export_orders_to_canonical_csv_bytes([(order, order.items)], include_guids=include_guids)
+    return Response(
+        content=data,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="canonical_{order_id}.csv"'},
+    )
+
+
+@router.get("/{order_id}/1c-payload", response_model=OneCOrderDTO, summary="Предпросмотр JSON для 1С (включая БСП и GUID)")
+async def preview_1c_payload(order_id: UUID, db: AsyncSession = Depends(get_db)) -> OneCOrderDTO:
+    stmt = select(Order).options(selectinload(Order.items)).where(Order.id == order_id)
+    order = (await db.execute(stmt)).scalar_one_or_none()
+    if not order:
+        raise HTTPException(status_code=404, detail="Заявка не найдена")
+    return _to_onec_dto(order)
