@@ -63,6 +63,14 @@ class OrderItemOut(BaseModel):
     total: float | None = None
 
 
+class FlatOrderItemOut(OrderItemOut):
+    order_guid: UUID
+    sync_seq: int
+    order_status: str
+    sender_email: str | None = None
+    subject: str | None = None
+
+
 class OrderSummaryOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

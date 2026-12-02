@@ -13,11 +13,22 @@ from app.api.dependencies import get_current_ui_user
 from app.core.database import get_db
 from app.models.job import ProcessingJob
 from app.models.mail import Attachment
-from app.models.order import Order
-from app.schemas.orders import OneCOrderDTO, OrderDetailOut, OrderItemOut, OrderReviewUpdate, OrderSummaryOut
+from app.models.order import Order, OrderItem
+from app.schemas.orders import (
+    FlatOrderItemOut,
+    OneCOrderDTO,
+    OrderDetailOut,
+    OrderItemOut,
+    OrderReviewUpdate,
+    OrderSummaryOut,
+)
 from app.services.address.enricher import resolve_stored_issues
 from app.services.onec_service import _to_onec_dto
-from app.services.order_filters import OrderFilterParams, query_orders_with_filters
+from app.services.order_filters import (
+    OrderFilterParams,
+    filter_order_items,
+    query_orders_with_filters,
+)
 from app.services.order_service import (
     apply_manual_review,
     export_order_to_xlsx_bytes,
@@ -88,6 +99,71 @@ def _order_to_summary(order: Order, items_count: int) -> OrderSummaryOut:
         created_at=order.created_at,
         updated_at=order.updated_at,
     )
+
+
+def _item_to_out_dict(it: OrderItem) -> dict:
+    return {
+        "id": it.id,
+        "row_guid": it.id,
+        "line_no": it.line_no,
+        "customer_inn": it.customer_inn,
+        "row_num_raw": it.row_num_raw,
+        "document_number": it.document_number,
+        "transport_type": it.transport_type,
+        "origin_raw_address": it.origin_raw_address,
+        "origin_normalized_address": it.origin_normalized_address,
+        "origin_confidence": it.origin_confidence,
+        "origin_source": it.origin_source,
+        "origin_fias_id": it.origin_fias_id,
+        "origin_postal_code": it.origin_postal_code,
+        "origin_fias_details": it.origin_fias_details or {},
+        "origin_bsp_address": it.origin_bsp_address or {},
+        "origin_issues": (
+            resolve_stored_issues(
+                raw_address=it.origin_raw_address,
+                normalized_address=it.origin_normalized_address,
+                postal_code=it.origin_postal_code,
+                fias_id=it.origin_fias_id,
+                fias_details=it.origin_fias_details or {},
+            )
+            if (it.origin_raw_address or it.origin_normalized_address)
+            else []
+        ),
+        "departure_date": it.departure_date,
+        "consignee": it.consignee,
+        "raw_address": it.raw_address,
+        "normalized_address": it.normalized_address,
+        "address_confidence": it.address_confidence,
+        "dest_source": it.dest_source,
+        "fias_id": it.fias_id,
+        "dest_postal_code": it.dest_postal_code,
+        "dest_fias_details": it.dest_fias_details or {},
+        "bsp_address": it.bsp_address or {},
+        "dest_issues": (
+            resolve_stored_issues(
+                raw_address=it.raw_address,
+                normalized_address=it.normalized_address,
+                postal_code=it.dest_postal_code,
+                fias_id=it.fias_id,
+                fias_details=it.dest_fias_details or {},
+            )
+            if (it.raw_address or it.normalized_address)
+            else []
+        ),
+        "arrival_date": it.arrival_date,
+        "pallets": float(it.pallets) if it.pallets is not None else None,
+        "weight_kg": float(it.weight_kg) if it.weight_kg is not None else None,
+        "volume_m3": float(it.volume_m3) if it.volume_m3 is not None else None,
+        "temperature_regime": it.temperature_regime,
+        "cost": float(it.cost) if it.cost is not None else None,
+        "comment": it.comment,
+        "article": it.article,
+        "name": it.name,
+        "unit": it.unit,
+        "quantity": float(it.quantity) if it.quantity is not None else None,
+        "price": float(it.price) if it.price is not None else None,
+        "total": float(it.total) if it.total is not None else None,
+    }
 
 
 @router.get("/stats", summary="Сводная статистика по заявкам и очереди задач")
@@ -237,7 +313,10 @@ async def export_bulk_canonical_xlsx(
     if status_filter:
         stmt = stmt.where(Order.status == status_filter)
     orders = await query_orders_with_filters(db, stmt, filters, offset=0, limit=500)
-    data = export_orders_to_canonical_xlsx_bytes([(o, o.items) for o in orders], include_guids=include_guids)
+    data = export_orders_to_canonical_xlsx_bytes(
+        [(o, filter_order_items(o, filters)) for o in orders],
+        include_guids=include_guids,
+    )
     return Response(
         content=data,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -260,7 +339,10 @@ async def export_bulk_canonical_csv(
     if status_filter:
         stmt = stmt.where(Order.status == status_filter)
     orders = await query_orders_with_filters(db, stmt, filters, offset=0, limit=500)
-    data = export_orders_to_canonical_csv_bytes([(o, o.items) for o in orders], include_guids=include_guids)
+    data = export_orders_to_canonical_csv_bytes(
+        [(o, filter_order_items(o, filters)) for o in orders],
+        include_guids=include_guids,
+    )
     return Response(
         content=data,
         media_type="text/csv; charset=utf-8",
@@ -269,16 +351,68 @@ async def export_bulk_canonical_csv(
 
 
 @router.get(
+    "/items",
+    response_model=list[FlatOrderItemOut],
+    summary="Построчный список рейсов/заявок из таблиц с фильтрами",
+    description=(
+        "Возвращает табличные строки (`order_items`) всех загруженных файлов в плоском виде (1 запись = 1 строка таблицы, "
+        "удобно для многострочных Excel/PDF вроде 607-строчных файлов) с фильтрацией по ИНН, дате отгрузки, адресам, GUID и пагинацией.\n\n"
+        "**Примеры запросов:**\n"
+        "- Первые 50 строк: `/api/v1/orders/items?limit=50&offset=0`\n"
+        "- По дате отгрузки: `/api/v1/orders/items?departure_date=01.12.2025&limit=50`\n"
+        "- По периоду отгрузки: `/api/v1/orders/items?departure_date_from=01.12.2025&departure_date_to=31.12.2025`\n"
+        "- По адресу доставки: `/api/v1/orders/items?dest_address=Шушары`\n"
+        "- По ИНН и строке: `/api/v1/orders/items?inn=7730248208&row_guid=<UUID>`"
+    ),
+)
+async def list_order_items(
+    status_filter: str | None = Query(
+        default=None,
+        alias="status",
+        description="Статус документа (`needs_review`, `ready_for_1c`, `synced_to_1c`, `error_1c`)",
+        openapi_examples={
+            "none": {"summary": "Все статусы", "value": ""},
+            "needs_review": {"summary": "На проверке", "value": "needs_review"},
+            "ready_for_1c": {"summary": "Готовы для 1С", "value": "ready_for_1c"},
+        },
+    ),
+    filters: OrderFilterParams = Depends(_filter_params),
+    limit: int = Query(default=50, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    db: AsyncSession = Depends(get_db),
+) -> list[FlatOrderItemOut]:
+    stmt = select(Order).options(selectinload(Order.items)).order_by(Order.created_at.desc())
+    if status_filter:
+        stmt = stmt.where(Order.status == status_filter)
+    orders = await query_orders_with_filters(db, stmt, filters, offset=0, limit=500)
+    flat_items: list[FlatOrderItemOut] = []
+    for o in orders:
+        for it in filter_order_items(o, filters):
+            flat_items.append(
+                FlatOrderItemOut(
+                    **_item_to_out_dict(it),
+                    order_guid=o.id,
+                    sync_seq=o.sync_seq,
+                    order_status=o.status,
+                    sender_email=o.sender_email,
+                    subject=o.subject,
+                )
+            )
+    return flat_items[offset : offset + limit]
+
+
+@router.get(
     "",
     response_model=list[OrderSummaryOut],
-    summary="Список заявок с фильтрами",
+    summary="Список заявок (документов) с фильтрами",
     description=(
         "Возвращает список загруженных заявок (документов) с фильтрацией по статусу, ИНН, дате отгрузки, адресам и GUID.\n\n"
-        "> **Важно:** 1 элемент ответа = 1 загруженный файл/документ (поле `items_count` показывает число строк внутри файла; "
-        "сами строки таблицы возвращаются в `GET /api/v1/orders/{order_id}` и `GET /api/v1/1c/orders`). "
-        "Статус очереди задач и карантина см. в `GET /api/v1/orders/stats`.\n\n"
+        "> **Важно:** 1 элемент ответа = 1 загруженный файл/документ (поле `items_count` показывает число подходящих строк внутри файла; "
+        "получить строки таблицы плоским списком можно через `GET /api/v1/orders/items?limit=50&offset=0`, а целиком по документу — в `GET /api/v1/orders/{order_id}` и `GET /api/v1/1c/orders`). "
+        "Состояние очереди задач и карантина см. в `GET /api/v1/orders/stats`.\n\n"
         "**Примеры запросов с фильтрами:**\n"
-        "- Все заявки (по умолчанию): `/api/v1/orders?limit=50&offset=0`\n"
+        "- Все документы (по умолчанию): `/api/v1/orders?limit=50&offset=0`\n"
+        "- Построчный список всех строк (для многострочных Excel): `/api/v1/orders/items?limit=50&offset=0`\n"
         "- По статусу: `/api/v1/orders?status=needs_review` или `/api/v1/orders?status=ready_for_1c`\n"
         "- По ИНН заказчика: `/api/v1/orders?inn=7718980630`\n"
         "- По точной дате отгрузки: `/api/v1/orders?departure_date=04.12.2026`\n"
@@ -310,7 +444,7 @@ async def list_orders(
     if status_filter:
         stmt = stmt.where(Order.status == status_filter)
     rows = await query_orders_with_filters(db, stmt, filters, offset=offset, limit=limit)
-    return [_order_to_summary(o, len(o.items)) for o in rows]
+    return [_order_to_summary(o, len(filter_order_items(o, filters))) for o in rows]
 
 
 @router.post(
@@ -396,63 +530,7 @@ async def get_order(order_id: UUID, db: AsyncSession = Depends(get_db)) -> Order
         parse_warnings=order.parse_warnings or [],
         detected_format=att.detected_format if att else "unknown",
         filename=att.filename if att else "",
-        items=[
-            OrderItemOut(
-                id=it.id,
-                row_guid=it.id,
-                line_no=it.line_no,
-                customer_inn=it.customer_inn,
-                row_num_raw=it.row_num_raw,
-                document_number=it.document_number,
-                transport_type=it.transport_type,
-                origin_raw_address=it.origin_raw_address,
-                origin_normalized_address=it.origin_normalized_address,
-                origin_confidence=it.origin_confidence,
-                origin_source=it.origin_source,
-                origin_fias_id=it.origin_fias_id,
-                origin_postal_code=it.origin_postal_code,
-                origin_fias_details=it.origin_fias_details or {},
-                origin_bsp_address=it.origin_bsp_address or {},
-                origin_issues=resolve_stored_issues(
-                    raw_address=it.origin_raw_address,
-                    normalized_address=it.origin_normalized_address,
-                    postal_code=it.origin_postal_code,
-                    fias_id=it.origin_fias_id,
-                    fias_details=it.origin_fias_details or {},
-                ) if (it.origin_raw_address or it.origin_normalized_address) else [],
-                departure_date=it.departure_date,
-                consignee=it.consignee,
-                raw_address=it.raw_address,
-                normalized_address=it.normalized_address,
-                address_confidence=it.address_confidence,
-                dest_source=it.dest_source,
-                fias_id=it.fias_id,
-                dest_postal_code=it.dest_postal_code,
-                dest_fias_details=it.dest_fias_details or {},
-                bsp_address=it.bsp_address or {},
-                dest_issues=resolve_stored_issues(
-                    raw_address=it.raw_address,
-                    normalized_address=it.normalized_address,
-                    postal_code=it.dest_postal_code,
-                    fias_id=it.fias_id,
-                    fias_details=it.dest_fias_details or {},
-                ) if (it.raw_address or it.normalized_address) else [],
-                arrival_date=it.arrival_date,
-                pallets=float(it.pallets) if it.pallets is not None else None,
-                weight_kg=float(it.weight_kg) if it.weight_kg is not None else None,
-                volume_m3=float(it.volume_m3) if it.volume_m3 is not None else None,
-                temperature_regime=it.temperature_regime,
-                cost=float(it.cost) if it.cost is not None else None,
-                comment=it.comment,
-                article=it.article,
-                name=it.name,
-                unit=it.unit,
-                quantity=float(it.quantity) if it.quantity is not None else None,
-                price=float(it.price) if it.price is not None else None,
-                total=float(it.total) if it.total is not None else None,
-            )
-            for it in order.items
-        ],
+        items=[OrderItemOut(**_item_to_out_dict(it)) for it in order.items],
     )
 
 

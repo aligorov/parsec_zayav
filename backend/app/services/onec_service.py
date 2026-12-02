@@ -7,7 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.models.order import Order
+from app.models.order import Order, OrderItem
 from app.schemas.common import BSPAddressDTO
 from app.schemas.orders import (
     OneCAckRequest,
@@ -18,10 +18,14 @@ from app.schemas.orders import (
 )
 from app.services.address.bsp_builder import build_bsp_address
 from app.services.address.enricher import resolve_stored_issues
-from app.services.order_filters import OrderFilterParams, query_orders_with_filters
+from app.services.order_filters import (
+    OrderFilterParams,
+    filter_order_items,
+    query_orders_with_filters,
+)
 
 
-def _to_onec_dto(order: Order) -> OneCOrderDTO:
+def _to_onec_dto(order: Order, items_override: list[OrderItem] | None = None) -> OneCOrderDTO:
     details = dict(order.fias_details or {})
     raw_bsp = dict(order.bsp_address or {})
     if not raw_bsp.get("value"):
@@ -38,7 +42,8 @@ def _to_onec_dto(order: Order) -> OneCOrderDTO:
         origin_bsp = BSPAddressDTO.model_validate(order.origin_bsp_address)
 
     item_dtos: list[OneCOrderItemDTO] = []
-    for it in order.items:
+    source_items = items_override if items_override is not None else order.items
+    for it in source_items:
         it_dest_bsp = (
             BSPAddressDTO.model_validate(it.bsp_address)
             if it.bsp_address and it.bsp_address.get("value")
@@ -195,7 +200,8 @@ async def fetch_orders_for_1c(
     )
     has_more = len(rows) > limit
     page_rows = rows[:limit]
-    dtos = [_to_onec_dto(o) for o in page_rows]
+    active_filters = filters or OrderFilterParams()
+    dtos = [_to_onec_dto(o, items_override=filter_order_items(o, active_filters)) for o in page_rows]
     next_seq = page_rows[-1].sync_seq if page_rows else after_seq
     return OneCOrdersPageOut(items=dtos, next_seq=next_seq, has_more=has_more)
 

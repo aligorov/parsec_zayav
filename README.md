@@ -71,9 +71,11 @@ cd parsec_zayav
 curl -H "X-API-Key: <TOKEN>" \
   "http://10.10.21.8:8080/api/v1/1c/orders?after_seq=0&limit=50&include_needs_review=true"
 
-# 2. Фильтр по ИНН заказчика
+# 2. Фильтр по ИНН заказчика (по документам и построчно по строкам таблицы)
 curl -H "Authorization: Bearer <TOKEN>" \
   "http://10.10.21.8:8080/api/v1/orders?inn=7718980630&limit=50&offset=0"
+curl -H "Authorization: Bearer <TOKEN>" \
+  "http://10.10.21.8:8080/api/v1/orders/items?limit=50&offset=0"
 
 # 3. Фильтр по точной дате или диапазону дат отгрузки (ДД.ММ.ГГГГ или YYYY-MM-DD)
 curl -H "X-API-Key: <TOKEN>" \

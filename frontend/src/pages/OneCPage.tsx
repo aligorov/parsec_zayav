@@ -39,10 +39,16 @@ const FILTER_EXAMPLES = [
     note: "Аналогично поддерживается ?row_guid=<UUID> для поиска документа по конкретной строке ТЧ.",
   },
   {
-    title: "Список заявок с фильтрами (Web UI / Swagger / отчёты)",
+    title: "Список заявок по документам (Web UI / Swagger / отчёты)",
     path: "/api/v1/orders?inn=7718980630&departure_date_from=01.12.2026&limit=50&offset=0",
     auth: "Bearer / Cookie",
-    note: "1 элемент ответа = 1 входящий документ (число строк — в items_count; строки внутри GET /api/v1/orders/{id}). Состояние очереди — GET /api/v1/orders/stats.",
+    note: "1 элемент ответа = 1 входящий файл/документ (число подходящих строк — в items_count; статус очереди — GET /api/v1/orders/stats).",
+  },
+  {
+    title: "Построчный список рейсов/строк таблицы (для многострочных Excel/PDF)",
+    path: "/api/v1/orders/items?limit=50&offset=0",
+    auth: "Bearer / Cookie",
+    note: "Отдаёт строки таблицы плоским списком (по 50 строк на страницу, например из 607-строчного Excel). Поддерживает фильтры inn, departure_date*, address, row_guid, order_guid.",
   },
   {
     title: "Выгрузка эталонного 15-колоночного Excel с GUID",
@@ -260,7 +266,14 @@ export const OneCPage: React.FC = () => {
                 <td className="px-2.5 py-2 font-mono text-sky-300 whitespace-nowrap">GET /api/v1/orders</td>
                 <td className="px-2.5 py-2 font-mono text-slate-400">Bearer / Cookie</td>
                 <td className="px-2.5 py-2">
-                  Поиск заявок для Web UI и отчётов по тем же фильтрам: <code>status</code>, <code>order_guid</code>, <code>row_guid</code>, <code>inn</code>, <code>departure_date*</code>, <code>address</code>, <code>q</code>.
+                  Поиск документов для Web UI и отчётов: <code>status</code>, <code>order_guid</code>, <code>row_guid</code>, <code>inn</code>, <code>departure_date*</code>, <code>address</code>, <code>q</code>.
+                </td>
+              </tr>
+              <tr>
+                <td className="px-2.5 py-2 font-mono text-sky-300 whitespace-nowrap">GET /api/v1/orders/items</td>
+                <td className="px-2.5 py-2 font-mono text-slate-400">Bearer / Cookie</td>
+                <td className="px-2.5 py-2">
+                  Построчный список строк таблиц (1 запись = 1 строка/рейс из файла) с теми же фильтрами, <code>limit</code>, <code>offset</code>, <code>order_guid</code> и <code>row_guid</code>.
                 </td>
               </tr>
               <tr>

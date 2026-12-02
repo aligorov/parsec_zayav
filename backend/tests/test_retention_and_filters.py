@@ -301,6 +301,77 @@ async def test_filters_inn_departure_date_address_and_guids(
     assert r_rguid.status_code == 200
     assert [x["order_guid"] for x in r_rguid.json()] == [str(o2_id)]
 
+    # 6. Многострочный файл (несколько рейсов в одном Order): построчная фильтрация в 1C, экспортах и /orders/items
+    i3_id = uuid.uuid4()
+    i4_id = uuid.uuid4()
+    o3_id = uuid.uuid4()
+    o3 = Order(
+        id=o3_id,
+        sync_seq=12,
+        attachment_id=att.id,
+        status="needs_review",
+        onec_status="pending",
+        order_number="5672",
+        order_date="30.11.2025",
+        counterparty_inn="7730248208",
+        counterparty_name="ООО Транс",
+        origin_normalized_address="Московская обл., г.о. Долгопрудный, г. Долгопрудный, пр-д Промышленный, д. 14",
+        normalized_address="г. Санкт-Петербург, вн.тер.г. п. Шушары, ш. Московское, д. 145 стр. 1",
+        address_confidence=0.94,
+        address_source="fias_public",
+        items=[
+            OrderItem(
+                id=i3_id,
+                line_no=1,
+                customer_inn="7730248208",
+                document_number="5672",
+                departure_date="30.11.2025",
+                origin_normalized_address="Московская обл., г.о. Долгопрудный, г. Долгопрудный, пр-д Промышленный, д. 14",
+                normalized_address="г. Санкт-Петербург, вн.тер.г. п. Шушары, ш. Московское, д. 145 стр. 1",
+                name="Рейс 5672",
+            ),
+            OrderItem(
+                id=i4_id,
+                line_no=2,
+                customer_inn="7730248208",
+                document_number="5689",
+                departure_date="01.12.2025",
+                origin_normalized_address="Московская обл., г.о. Долгопрудный, г. Долгопрудный, пр-д Промышленный, д. 14",
+                normalized_address="Ленинградская обл., м.р-н Тосненский, г.п. Фёдоровское, ул. Почтовая, зд. 18А",
+                name="Рейс 5689",
+            ),
+        ],
+    )
+    db_session.add(o3)
+    await db_session.commit()
+
+    # Фильтр в 1С должен отбирать только подходящую строку (i4_id), а не все строки файла
+    r_1c_row = await api_client.get(
+        "/api/v1/1c/orders?after_seq=11&departure_date=01.12.2025&include_needs_review=true",
+        headers=onec_headers,
+    )
+    assert r_1c_row.status_code == 200
+    assert [x["row_guid"] for x in r_1c_row.json()["items"][0]["items"]] == [str(i4_id)]
+
+    # Построчный эндпоинт /api/v1/orders/items отдаёт все строки и фильтрует их построчно
+    r_flat_all = await api_client.get(f"/api/v1/orders/items?order_guid={o3_id}", headers=ui_headers)
+    assert r_flat_all.status_code == 200
+    assert [x["row_guid"] for x in r_flat_all.json()] == [str(i3_id), str(i4_id)]
+
+    r_flat_shushary = await api_client.get("/api/v1/orders/items?dest_address=Шушары", headers=ui_headers)
+    assert r_flat_shushary.status_code == 200
+    assert [x["row_guid"] for x in r_flat_shushary.json()] == [str(i3_id)]
+
+    # Экспорт XLSX по фильтру даты тоже отдаёт только отфильтрованную строку
+    r_xlsx_dt = await api_client.get(
+        "/api/v1/orders/export-canonical.xlsx?departure_date=01.12.2025&include_guids=true",
+        headers=ui_headers,
+    )
+    wb_dt = openpyxl.load_workbook(io.BytesIO(r_xlsx_dt.content))
+    ws_dt = wb_dt.active
+    assert ws_dt.max_row == 3
+    assert ws_dt.cell(3, 17).value == str(i4_id)
+
 
 async def test_imap_security_modes_password_and_russian_openapi(
     api_client: AsyncClient,

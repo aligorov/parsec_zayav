@@ -182,6 +182,104 @@ def order_matches_date_range(
     return False
 
 
+def has_row_level_filters(filters: OrderFilterParams | None) -> bool:
+    if not filters:
+        return False
+    return bool(
+        filters.row_guid is not None
+        or (filters.inn and filters.inn.strip())
+        or (filters.departure_date and filters.departure_date.strip())
+        or parse_ru_date(filters.departure_date_from) is not None
+        or parse_ru_date(filters.departure_date_to) is not None
+        or (filters.address and filters.address.strip())
+        or (filters.origin_address and filters.origin_address.strip())
+        or (filters.dest_address and filters.dest_address.strip())
+        or (filters.q and filters.q.strip())
+    )
+
+
+def item_matches_filters(order: Order, item: OrderItem, filters: OrderFilterParams) -> bool:
+    if filters.order_guid is not None and order.id != filters.order_guid:
+        return False
+    if filters.row_guid is not None and item.id != filters.row_guid:
+        return False
+
+    if filters.inn and filters.inn.strip():
+        digits = re.sub(r"\s+", "", filters.inn.strip()).lower()
+        eff_inn = re.sub(r"\s+", "", (item.customer_inn or order.counterparty_inn or "")).lower()
+        if digits not in eff_inn:
+            return False
+
+    eff_origin_raw = (item.origin_raw_address or order.origin_raw_address or "").lower()
+    eff_origin_norm = (item.origin_normalized_address or order.origin_normalized_address or "").lower()
+    eff_dest_raw = (item.raw_address or order.raw_address or "").lower()
+    eff_dest_norm = (item.normalized_address or order.normalized_address or "").lower()
+
+    if filters.address and filters.address.strip():
+        term = filters.address.strip().lower()
+        if not any(term in s for s in (eff_origin_raw, eff_origin_norm, eff_dest_raw, eff_dest_norm)):
+            return False
+
+    if filters.origin_address and filters.origin_address.strip():
+        term = filters.origin_address.strip().lower()
+        if term not in eff_origin_raw and term not in eff_origin_norm:
+            return False
+
+    if filters.dest_address and filters.dest_address.strip():
+        term = filters.dest_address.strip().lower()
+        if term not in eff_dest_raw and term not in eff_dest_norm:
+            return False
+
+    eff_date_str = (item.departure_date or order.order_date or "").strip()
+    if filters.departure_date and filters.departure_date.strip():
+        variants = _date_search_variants(filters.departure_date)
+        parsed_target = parse_ru_date(filters.departure_date)
+        parsed_item = parse_ru_date(eff_date_str)
+        str_match = any(v.lower() in eff_date_str.lower() for v in variants)
+        if not str_match and not (parsed_target and parsed_item and parsed_target == parsed_item):
+            return False
+
+    dt_from = parse_ru_date(filters.departure_date_from)
+    dt_to = parse_ru_date(filters.departure_date_to)
+    if dt_from is not None or dt_to is not None:
+        item_dt = parse_ru_date(eff_date_str)
+        if item_dt is None:
+            return False
+        if dt_from is not None and item_dt < dt_from:
+            return False
+        if dt_to is not None and item_dt > dt_to:
+            return False
+
+    if filters.q and filters.q.strip():
+        term = filters.q.strip().lower()
+        haystack = " ".join(
+            x
+            for x in (
+                item.document_number or order.order_number or "",
+                item.customer_inn or order.counterparty_inn or "",
+                item.consignee or order.counterparty_name or "",
+                eff_origin_raw,
+                eff_origin_norm,
+                eff_dest_raw,
+                eff_dest_norm,
+                order.sender_email or "",
+                order.subject or "",
+            )
+            if x
+        ).lower()
+        if term not in haystack:
+            return False
+
+    return True
+
+
+def filter_order_items(order: Order, filters: OrderFilterParams | None) -> list[OrderItem]:
+    items = list(order.items or [])
+    if not filters or not has_row_level_filters(filters):
+        return items
+    return [it for it in items if item_matches_filters(order, it, filters)]
+
+
 async def query_orders_with_filters(
     db: AsyncSession,
     base_stmt: Select[tuple[Order]],
