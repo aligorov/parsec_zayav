@@ -16,11 +16,11 @@ from app.schemas.addresses import (
     AddressTestRequest,
     AddressTestResponse,
 )
-from app.services.address.dadata_client import suggest_addresses
+from app.services.address.dadata_client import format_dadata_1c_address, suggest_addresses
 from app.services.address.engine import resolve_address, upsert_address_cache
 from app.services.address.fias_public_client import suggest_via_fias_public
 from app.services.address.preprocessor import preprocess_address
-from app.services.settings_service import get_setting_group
+from app.services.settings_service import get_setting_group, resolve_dadata_keys
 
 router = APIRouter(
     prefix="/addresses", tags=["Адреса ФИАС/ГАР"], dependencies=[Depends(get_current_ui_user)]
@@ -30,8 +30,8 @@ router = APIRouter(
 @router.get(
     "/suggest",
     response_model=list[AddressSuggestOut],
-    summary="Подсказки адресов (кэш + ФИАС ФНС + DaData)",
-    description="Ищет эталонные адреса в локальном кэше `address_cache`, бесплатном публичном ФИАС/ГАР ФНС (`fias.nalog.ru`) и DaData.",
+    summary="Подсказки адресов (DaData + кэш + ФИАС ФНС)",
+    description="Ищет эталонные адреса с приоритетом DaData (при включённом prefer_dadata и наличии API-ключа), локального кэша и публичного ФИАС/ГАР ФНС (`fias.nalog.ru`).",
 )
 async def autocomplete_address(
     q: str = Query(..., min_length=3, max_length=300, description="Строка поиска адреса"),
@@ -39,7 +39,13 @@ async def autocomplete_address(
     db: AsyncSession = Depends(get_db),
 ) -> list[AddressSuggestOut]:
     results: list[AddressSuggestOut] = []
-    # First return fast verified matches from local address_cache
+    addr_cfg = await get_setting_group(db, "address")
+    prefer_dadata = bool(addr_cfg.get("prefer_dadata", True))
+    use_fias_public = bool(addr_cfg.get("use_fias_public_api", True))
+    dadata_mode = str(addr_cfg.get("dadata_mode", "suggest_ui_only"))
+    daily_limit = int(addr_cfg.get("dadata_daily_limit", 10000))
+    dadata_api_key, _ = await resolve_dadata_keys(db)
+
     pat = f"%{q.strip()}%"
     cached = (
         await db.execute(
@@ -49,16 +55,26 @@ async def autocomplete_address(
                 AddressCache.normalized_address.ilike(pat),
             )
             .order_by(AddressCache.hit_count.desc())
-            .limit(3)
+            .limit(5)
         )
     ).scalars().all()
+    if prefer_dadata and dadata_api_key:
+        cached = sorted(
+            cached,
+            key=lambda c: 0 if c.source in ("manual", "dadata_clean", "dadata_suggest") else 1,
+        )
+
     seen_vals: set[str] = set()
-    for c in cached:
-        seen_vals.add(c.normalized_address)
+    for c in cached[:3]:
+        val = c.normalized_address
+        if c.source in ("dadata_clean", "dadata_suggest") and isinstance(c.raw_provider_json, dict):
+            data_blob = c.raw_provider_json.get("data") if isinstance(c.raw_provider_json.get("data"), dict) else c.raw_provider_json
+            val = format_dadata_1c_address(data_blob or {}, val) or val
+        seen_vals.add(val)
         results.append(
             AddressSuggestOut(
-                value=c.normalized_address,
-                short_value=c.normalized_address,
+                value=val,
+                short_value=val,
                 fias_id=c.fias_id,
                 postal_code=c.postal_code,
                 oktmo=c.oktmo,
@@ -68,16 +84,37 @@ async def autocomplete_address(
             )
         )
 
-    addr_cfg = await get_setting_group(db, "address")
-    use_fias_public = bool(addr_cfg.get("use_fias_public_api", True))
-    if use_fias_public and len(results) < count:
+    async def _append_dadata() -> None:
+        if dadata_mode == "disabled" or not dadata_api_key or len(results) >= count:
+            return
+        dadata_items = await suggest_addresses(db, q, count=count, daily_limit=daily_limit)
+        for item in dadata_items:
+            if item["value"] in seen_vals or len(results) >= count:
+                continue
+            seen_vals.add(item["value"])
+            results.append(
+                AddressSuggestOut(
+                    value=item["value"],
+                    short_value=item["short_value"],
+                    fias_id=item["fias_id"],
+                    postal_code=item["postal_code"],
+                    oktmo=item["oktmo"],
+                    okato=item["okato"],
+                    fias_details=item["fias_details"],
+                    source="dadata_suggest",
+                )
+            )
+
+    async def _append_fias_public() -> None:
+        if not use_fias_public or len(results) >= count:
+            return
         try:
             fias_items = await suggest_via_fias_public(q, count=count)
         except Exception:
             fias_items = []
         for item in fias_items:
             val = item.get("value") or ""
-            if not val or val in seen_vals:
+            if not val or val in seen_vals or len(results) >= count:
                 continue
             seen_vals.add(val)
             results.append(
@@ -93,26 +130,12 @@ async def autocomplete_address(
                 )
             )
 
-    dadata_mode = str(addr_cfg.get("dadata_mode", "suggest_ui_only"))
-    daily_limit = int(addr_cfg.get("dadata_daily_limit", 10000))
-    if dadata_mode != "disabled" and len(results) < count:
-        dadata_items = await suggest_addresses(db, q, count=count, daily_limit=daily_limit)
-        for item in dadata_items:
-            if item["value"] in seen_vals:
-                continue
-            seen_vals.add(item["value"])
-            results.append(
-                AddressSuggestOut(
-                    value=item["value"],
-                    short_value=item["short_value"],
-                    fias_id=item["fias_id"],
-                    postal_code=item["postal_code"],
-                    oktmo=item["oktmo"],
-                    okato=item["okato"],
-                    fias_details=item["fias_details"],
-                    source="dadata_suggest",
-                )
-            )
+    if prefer_dadata and dadata_api_key and dadata_mode != "disabled":
+        await _append_dadata()
+        await _append_fias_public()
+    else:
+        await _append_fias_public()
+        await _append_dadata()
     return results[:count]
 
 

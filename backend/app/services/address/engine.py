@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.address import AddressCache
 from app.services.address.bsp_builder import build_bsp_address
-from app.services.address.dadata_client import clean_address, suggest_addresses
+from app.services.address.dadata_client import clean_address, format_dadata_1c_address, suggest_addresses
 from app.services.address.enricher import (
     abbreviate_1c_address,
     enrich_address_text,
@@ -21,7 +21,7 @@ from app.services.address.enricher import (
 from app.services.address.fias_public_client import resolve_via_fias_public
 from app.services.address.local_gar import lookup_local_gar
 from app.services.address.preprocessor import PreprocessedAddress, preprocess_address
-from app.services.settings_service import get_setting_group
+from app.services.settings_service import get_setting_group, resolve_dadata_keys
 
 logger = logging.getLogger(__name__)
 
@@ -142,6 +142,7 @@ async def upsert_address_cache(
     fias_details: dict[str, Any] | None = None,
     qc: int | None = None,
     raw_provider_json: dict[str, Any] | None = None,
+    address_type: str = "Муниципальный",
 ) -> AddressCache:
     pre = preprocess_address(raw_address)
     details = fias_details or {}
@@ -155,6 +156,7 @@ async def upsert_address_cache(
         corpus=pre.corpus or details.get("corpus"),
         building=pre.building or details.get("building"),
         flat=pre.flat or details.get("flat"),
+        address_type=address_type,
     )
 
     values = {
@@ -240,6 +242,44 @@ def _merge_comments(*parts: str | None) -> str | None:
     return "; ".join(items) or None
 
 
+def _score_dadata_candidate(item: dict[str, Any], pre: PreprocessedAddress) -> float:
+    details = item.get("fias_details") or {}
+    score = 0.0
+    cand_house = str(details.get("house") or "").strip().lower()
+    exp_house = (pre.house_num or "").strip().lower()
+    if exp_house:
+        if cand_house == exp_house:
+            score += 100.0
+        elif not cand_house:
+            score -= 35.0
+        else:
+            score -= 20.0
+    if pre.corpus and str(details.get("corpus") or "").strip().lower() == pre.corpus.lower():
+        score += 30.0
+    if pre.building and str(details.get("building") or "").strip().lower() == pre.building.lower():
+        score += 30.0
+    if details.get("house_fias_id"):
+        score += 15.0
+    if details.get("fias_id"):
+        score += 10.0
+    val_low = str(item.get("value") or "").lower()
+    if (
+        pre.street_norm
+        and "романцево" not in pre.street_norm
+        and "романцево" in val_low
+    ):
+        score -= 15.0
+    return score
+
+
+def _format_cached_address(cached: AddressCache) -> str:
+    raw_json = cached.raw_provider_json if isinstance(cached.raw_provider_json, dict) else {}
+    if cached.source in ("dadata_clean", "dadata_suggest"):
+        data_blob = raw_json.get("data") if isinstance(raw_json.get("data"), dict) else raw_json
+        return format_dadata_1c_address(data_blob or {}, cached.normalized_address) or cached.normalized_address
+    return abbreviate_1c_address(cached.normalized_address) or cached.normalized_address
+
+
 async def resolve_address(
     db: AsyncSession,
     raw_address: str | None,
@@ -270,12 +310,16 @@ async def resolve_address(
     auto_threshold = float(addr_cfg.get("auto_approve_threshold", 0.85))
     dadata_mode = str(addr_cfg.get("dadata_mode", "suggest_ui_only"))
     daily_limit = int(addr_cfg.get("dadata_daily_limit", 10000))
+    prefer_dadata = bool(addr_cfg.get("prefer_dadata", True))
     use_local_gar = bool(addr_cfg.get("use_local_gar", True))
     use_fias_public = bool(addr_cfg.get("use_fias_public_api", True))
     auto_enrich_city = bool(addr_cfg.get("auto_enrich_city", True))
     default_city_hint = str(addr_cfg.get("default_city_hint", "") or "")
     default_region_hint = str(addr_cfg.get("default_region_hint", "") or "")
     require_house = bool(addr_cfg.get("require_house_fias_for_auto", False))
+
+    dadata_api_key, dadata_secret_key = await resolve_dadata_keys(db)
+    dadata_auto_active = bool(dadata_api_key) and dadata_mode in ("clean_auto", "suggest_hybrid")
 
     pre_raw = preprocess_address(raw_address)
     enriched = enrich_address_text(
@@ -370,8 +414,10 @@ async def resolve_address(
     if not cached and pre_raw.canonical_key != pre.canonical_key:
         cached, cache_conf, cache_source = await _find_cache_match(db, pre_raw, trgm_threshold)
 
-    if cached:
-        cached_norm = abbreviate_1c_address(cached.normalized_address) or cached.normalized_address
+    def _resolution_from_cached() -> AddressResolution:
+        assert cached is not None
+        cached_norm = _format_cached_address(cached)
+        addr_type = "Административный" if cached.source in ("dadata_clean", "dadata_suggest") else "Муниципальный"
         fias_details = {
             "postal_code": cached.postal_code,
             "region_fias_id": cached.region_fias_id,
@@ -395,10 +441,13 @@ async def resolve_address(
             corpus=pre.corpus,
             building=pre.building,
             flat=pre.flat,
+            address_type=addr_type,
         )
         if bsp.get("value"):
             bsp = dict(bsp)
-            bsp["value"] = abbreviate_1c_address(bsp["value"]) or cached_norm
+            bsp["value"] = cached_norm
+            if addr_type == "Административный":
+                bsp["addressType"] = addr_type
         return _build_resolution(
             normalized_address=cached_norm,
             confidence=cache_conf,
@@ -413,169 +462,222 @@ async def resolve_address(
             bsp_address=bsp,
         )
 
-    # 3. Local GAR table lookup (if populated)
-    if use_local_gar:
-        gar_hit = await lookup_local_gar(db, pre, trgm_threshold=trgm_threshold)
-        if gar_hit:
-            details = gar_hit["fias_details"]
-            conf = float(gar_hit["confidence"])
-            is_verified = conf >= auto_threshold
-            cached_row = await upsert_address_cache(
-                db,
-                raw_address=enriched.enriched_text or raw_address,
-                normalized_address=gar_hit["normalized_address"],
-                source="local_gar",
-                confidence=conf,
-                is_verified=is_verified,
-                fias_id=gar_hit["fias_id"],
-                gar_object_id=gar_hit["gar_object_id"],
-                postal_code=gar_hit["postal_code"],
-                oktmo=gar_hit["oktmo"],
-                okato=gar_hit["okato"],
-                fias_details=details,
-            )
-            return _build_resolution(
-                normalized_address=gar_hit["normalized_address"],
-                confidence=conf,
-                source="local_gar",
-                is_verified=is_verified,
-                fias_id=gar_hit["fias_id"],
-                gar_object_id=gar_hit["gar_object_id"],
-                postal_code=gar_hit["postal_code"],
-                oktmo=gar_hit["oktmo"],
-                okato=gar_hit["okato"],
-                fias_details=details,
-                bsp_address=cached_row.bsp_json,
-            )
+    # Кэш от DaData / ручной проверки отдаём сразу; более ранний кэш (fias_public/local_gar)
+    # держим как fallback и обновляем через DaData, если приоритет DaData активен.
+    if cached and (
+        cached.source in ("manual", "dadata_clean", "dadata_suggest")
+        or not (prefer_dadata and dadata_auto_active)
+    ):
+        return _resolution_from_cached()
 
-    # 3.5. Official free FNS FIAS Public API (fias.nalog.ru SPAS v2.0)
-    if use_fias_public:
-        fias_hit = await resolve_via_fias_public(pre, enriched.fias_search_queries)
-        if fias_hit and fias_hit.get("normalized_address"):
-            details = dict(fias_hit["fias_details"])
-            conf = float(fias_hit["confidence"])
-            if enriched.city_enriched:
-                # Если город был угадан из контекста файла, чуть снижаем авто-уверенность, чтобы оператор мог увидеть пометку
-                conf = min(conf, 0.88)
-            house_ok = bool(fias_hit.get("house_confirmed", True))
-            is_verified = conf >= auto_threshold and (not require_house or house_ok)
-            extra_notes = []
-            if not house_ok and pre.house_num:
-                extra_notes.append(f"Дом {pre.house_num} не найден в ГАР ФНС (привязан к улице)")
-            cached_row = await upsert_address_cache(
-                db,
-                raw_address=enriched.enriched_text or raw_address,
-                normalized_address=fias_hit["normalized_address"],
-                source="fias_public",
-                confidence=conf,
-                is_verified=is_verified,
-                fias_id=fias_hit.get("fias_id"),
-                gar_object_id=fias_hit.get("gar_object_id"),
-                postal_code=fias_hit.get("postal_code"),
-                oktmo=fias_hit.get("oktmo"),
-                okato=fias_hit.get("okato"),
-                fias_details=details,
-                raw_provider_json=fias_hit.get("raw"),
-            )
-            return _build_resolution(
-                normalized_address=fias_hit["normalized_address"],
-                confidence=conf,
-                source="fias_public",
-                is_verified=is_verified,
-                fias_id=fias_hit.get("fias_id"),
-                gar_object_id=fias_hit.get("gar_object_id"),
-                postal_code=fias_hit.get("postal_code"),
-                oktmo=fias_hit.get("oktmo"),
-                okato=fias_hit.get("okato"),
-                fias_details=details,
-                bsp_address=cached_row.bsp_json,
-                extra_notes=extra_notes,
-            )
-
-    # 4. DaData (clean_auto or suggest_hybrid if enabled)
     query_for_dadata = enriched.enriched_text or pre.cleaned_full or raw_address
-    if dadata_mode == "clean_auto":
-        cleaned = await clean_address(db, query_for_dadata, daily_limit=daily_limit)
-        if cleaned:
-            qc = cleaned.get("qc")
-            qc_house = cleaned.get("qc_house")
-            conf = 0.98 if qc == 0 else (0.78 if qc == 1 else 0.45)
-            if require_house and pre.house_num and qc_house not in (2, 3, 4):
-                conf = min(conf, 0.70)
-            details = cleaned["fias_details"]
-            is_verified = qc == 0 and conf >= auto_threshold
-            cached_row = await upsert_address_cache(
-                db,
-                raw_address=enriched.enriched_text or raw_address,
-                normalized_address=cleaned["value"],
-                source="dadata_clean",
-                confidence=conf,
-                is_verified=is_verified,
-                fias_id=cleaned["fias_id"],
-                postal_code=cleaned["postal_code"],
-                oktmo=cleaned["oktmo"],
-                okato=cleaned["okato"],
-                fias_details=details,
-                qc=qc,
-                raw_provider_json=cleaned["raw"],
-            )
-            return _build_resolution(
-                normalized_address=cleaned["value"],
-                confidence=conf,
-                source="dadata_clean",
-                is_verified=is_verified,
-                fias_id=cleaned["fias_id"],
-                gar_object_id=None,
-                postal_code=cleaned["postal_code"],
-                oktmo=cleaned["oktmo"],
-                okato=cleaned["okato"],
-                fias_details=details,
-                bsp_address=cached_row.bsp_json,
-            )
 
-    if dadata_mode == "suggest_hybrid":
-        suggestions = await suggest_addresses(db, query_for_dadata, count=1, daily_limit=daily_limit)
-        if suggestions:
-            top = suggestions[0]
-            details = top["fias_details"]
-            has_house_match = bool(details.get("house_fias_id") or details.get("house"))
-            if pre.house_num and not has_house_match:
-                conf = 0.55
-            elif details.get("house_fias_id"):
-                conf = 0.90
-            elif details.get("street_fias_id") and not pre.house_num:
-                conf = 0.85
-            else:
-                conf = 0.65
+    async def _try_dadata() -> AddressResolution | None:
+        if not dadata_auto_active:
+            return None
 
-            is_verified = conf >= auto_threshold
-            cached_row = await upsert_address_cache(
-                db,
-                raw_address=enriched.enriched_text or raw_address,
-                normalized_address=top["value"],
-                source="dadata_suggest",
-                confidence=conf,
-                is_verified=is_verified,
-                fias_id=top["fias_id"],
-                postal_code=top["postal_code"],
-                oktmo=top["oktmo"],
-                okato=top["okato"],
-                fias_details=details,
-                raw_provider_json=top["raw"],
+        if dadata_mode == "clean_auto" and dadata_secret_key:
+            cleaned = await clean_address(db, query_for_dadata, daily_limit=daily_limit)
+            details_c = (cleaned or {}).get("fias_details") or {}
+            if cleaned and cleaned.get("qc") != 2 and (
+                cleaned.get("fias_id") or details_c.get("street") or details_c.get("city")
+            ):
+                qc = cleaned.get("qc")
+                qc_house = cleaned.get("qc_house")
+                conf = 0.98 if qc == 0 else (0.78 if qc in (1, 3) else 0.45)
+                if enriched.city_enriched:
+                    conf = min(conf, 0.88)
+                if require_house and pre.house_num and qc_house not in (2, 3, 4):
+                    conf = min(conf, 0.70)
+                is_verified = qc == 0 and conf >= auto_threshold
+                cached_row = await upsert_address_cache(
+                    db,
+                    raw_address=enriched.enriched_text or raw_address,
+                    normalized_address=cleaned["value"],
+                    source="dadata_clean",
+                    confidence=conf,
+                    is_verified=is_verified,
+                    fias_id=cleaned["fias_id"],
+                    postal_code=cleaned["postal_code"],
+                    oktmo=cleaned["oktmo"],
+                    okato=cleaned["okato"],
+                    fias_details=details_c,
+                    qc=qc,
+                    raw_provider_json=cleaned["raw"],
+                    address_type="Административный",
+                )
+                return _build_resolution(
+                    normalized_address=cleaned["value"],
+                    confidence=conf,
+                    source="dadata_clean",
+                    is_verified=is_verified,
+                    fias_id=cleaned["fias_id"],
+                    gar_object_id=None,
+                    postal_code=cleaned["postal_code"],
+                    oktmo=cleaned["oktmo"],
+                    okato=cleaned["okato"],
+                    fias_details=details_c,
+                    bsp_address=cached_row.bsp_json,
+                )
+
+        # Режим suggest_hybrid или автоматический fallback с /clean на /suggest (если нет Secret-ключа или /clean не сработал)
+        suggestions = await suggest_addresses(db, query_for_dadata, count=5, daily_limit=daily_limit)
+        if not suggestions and enriched.fias_search_queries:
+            alt_q = enriched.fias_search_queries[0]
+            if alt_q and alt_q != query_for_dadata:
+                suggestions = await suggest_addresses(db, alt_q, count=5, daily_limit=daily_limit)
+        if not suggestions:
+            return None
+
+        top = max(suggestions, key=lambda item: _score_dadata_candidate(item, pre))
+        details = top["fias_details"]
+        has_house_match = bool(
+            details.get("house_fias_id")
+            or (
+                details.get("house")
+                and (not pre.house_num or str(details.get("house")).strip().lower() == pre.house_num.lower())
             )
-            return _build_resolution(
-                normalized_address=top["value"],
-                confidence=conf,
-                source="dadata_suggest",
-                is_verified=is_verified,
-                fias_id=top["fias_id"],
-                gar_object_id=None,
-                postal_code=top["postal_code"],
-                oktmo=top["oktmo"],
-                okato=top["okato"],
-                fias_details=details,
-                bsp_address=cached_row.bsp_json,
-            )
+        )
+        if pre.house_num and not has_house_match:
+            conf = 0.55
+        elif details.get("house_fias_id") or (pre.house_num and has_house_match and details.get("fias_id")):
+            conf = 0.94
+        elif details.get("street_fias_id") and not pre.house_num:
+            conf = 0.86
+        else:
+            conf = 0.65
+
+        if enriched.city_enriched:
+            conf = min(conf, 0.88)
+        if require_house and pre.house_num and not details.get("house_fias_id"):
+            conf = min(conf, 0.70)
+
+        is_verified = conf >= auto_threshold
+        cached_row = await upsert_address_cache(
+            db,
+            raw_address=enriched.enriched_text or raw_address,
+            normalized_address=top["value"],
+            source="dadata_suggest",
+            confidence=conf,
+            is_verified=is_verified,
+            fias_id=top["fias_id"],
+            postal_code=top["postal_code"],
+            oktmo=top["oktmo"],
+            okato=top["okato"],
+            fias_details=details,
+            raw_provider_json=top["raw"],
+            address_type="Административный",
+        )
+        return _build_resolution(
+            normalized_address=top["value"],
+            confidence=conf,
+            source="dadata_suggest",
+            is_verified=is_verified,
+            fias_id=top["fias_id"],
+            gar_object_id=None,
+            postal_code=top["postal_code"],
+            oktmo=top["oktmo"],
+            okato=top["okato"],
+            fias_details=details,
+            bsp_address=cached_row.bsp_json,
+        )
+
+    async def _try_local_and_fias() -> AddressResolution | None:
+        if use_local_gar:
+            gar_hit = await lookup_local_gar(db, pre, trgm_threshold=trgm_threshold)
+            if gar_hit:
+                details = gar_hit["fias_details"]
+                conf = float(gar_hit["confidence"])
+                is_verified = conf >= auto_threshold
+                cached_row = await upsert_address_cache(
+                    db,
+                    raw_address=enriched.enriched_text or raw_address,
+                    normalized_address=gar_hit["normalized_address"],
+                    source="local_gar",
+                    confidence=conf,
+                    is_verified=is_verified,
+                    fias_id=gar_hit.get("fias_id"),
+                    gar_object_id=gar_hit.get("gar_object_id"),
+                    postal_code=gar_hit.get("postal_code"),
+                    oktmo=gar_hit.get("oktmo"),
+                    okato=gar_hit.get("okato"),
+                    fias_details=details,
+                )
+                return _build_resolution(
+                    normalized_address=gar_hit["normalized_address"],
+                    confidence=conf,
+                    source="local_gar",
+                    is_verified=is_verified,
+                    fias_id=gar_hit.get("fias_id"),
+                    gar_object_id=gar_hit.get("gar_object_id"),
+                    postal_code=gar_hit.get("postal_code"),
+                    oktmo=gar_hit.get("oktmo"),
+                    okato=gar_hit.get("okato"),
+                    fias_details=details,
+                    bsp_address=cached_row.bsp_json,
+                )
+
+        if use_fias_public:
+            fias_hit = await resolve_via_fias_public(pre, enriched.fias_search_queries)
+            if fias_hit and fias_hit.get("normalized_address"):
+                details = dict(fias_hit["fias_details"])
+                conf = float(fias_hit["confidence"])
+                if enriched.city_enriched:
+                    conf = min(conf, 0.88)
+                house_ok = bool(fias_hit.get("house_confirmed", True))
+                is_verified = conf >= auto_threshold and (not require_house or house_ok)
+                extra_notes = []
+                if not house_ok and pre.house_num:
+                    extra_notes.append(f"Дом {pre.house_num} не найден в ГАР ФНС (привязан к улице)")
+                cached_row = await upsert_address_cache(
+                    db,
+                    raw_address=enriched.enriched_text or raw_address,
+                    normalized_address=fias_hit["normalized_address"],
+                    source="fias_public",
+                    confidence=conf,
+                    is_verified=is_verified,
+                    fias_id=fias_hit.get("fias_id"),
+                    gar_object_id=fias_hit.get("gar_object_id"),
+                    postal_code=fias_hit.get("postal_code"),
+                    oktmo=fias_hit.get("oktmo"),
+                    okato=fias_hit.get("okato"),
+                    fias_details=details,
+                    raw_provider_json=fias_hit.get("raw"),
+                )
+                return _build_resolution(
+                    normalized_address=fias_hit["normalized_address"],
+                    confidence=conf,
+                    source="fias_public",
+                    is_verified=is_verified,
+                    fias_id=fias_hit.get("fias_id"),
+                    gar_object_id=fias_hit.get("gar_object_id"),
+                    postal_code=fias_hit.get("postal_code"),
+                    oktmo=fias_hit.get("oktmo"),
+                    okato=fias_hit.get("okato"),
+                    fias_details=details,
+                    bsp_address=cached_row.bsp_json,
+                    extra_notes=extra_notes,
+                )
+        return None
+
+    if prefer_dadata and dadata_auto_active:
+        res_dd = await _try_dadata()
+        if res_dd:
+            return res_dd
+        if cached:
+            return _resolution_from_cached()
+        res_fias = await _try_local_and_fias()
+        if res_fias:
+            return res_fias
+    else:
+        if cached:
+            return _resolution_from_cached()
+        res_fias = await _try_local_and_fias()
+        if res_fias:
+            return res_fias
+        res_dd = await _try_dadata()
+        if res_dd:
+            return res_dd
 
     # 5. Unverified fallback (с уже дополненным городом/регионом и перечнем замечаний)
     norm_fallback = enriched.enriched_text or pre.cleaned_full or raw_address

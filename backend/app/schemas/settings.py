@@ -41,6 +41,30 @@ class AddressSettingsSchema(BaseModel):
         description="Режим работы DaData: suggest_ui_only | clean_auto | suggest_hybrid | disabled",
     )
     dadata_daily_limit: int = Field(default=10000, ge=0, le=1000000, description="Суточный лимит запросов в DaData")
+    prefer_dadata: bool = Field(
+        default=True,
+        description="Приоритетно использовать DaData до обращения к ФИАС/ГАР ФНС (с fallback на ФИАС и кэш)",
+    )
+    dadata_api_key: str | None = Field(
+        default=None,
+        description="Новый API-ключ DaData (передаётся только при сохранении; в GET всегда пусто)",
+    )
+    dadata_secret_key: str | None = Field(
+        default=None,
+        description="Новый Секретный ключ DaData для /clean (передаётся только при сохранении; в GET всегда пусто)",
+    )
+    clear_dadata_keys: bool = Field(
+        default=False,
+        description="Очистить сохранённые в БД ключи DaData",
+    )
+    dadata_api_key_configured: bool = Field(
+        default=False,
+        description="Признак того, что API-ключ DaData уже задан в БД или /run/secrets/dadata_api_key",
+    )
+    dadata_secret_key_configured: bool = Field(
+        default=False,
+        description="Признак того, что Secret-ключ DaData уже задан в БД или /run/secrets/dadata_secret_key",
+    )
     pg_trgm_threshold: float = Field(default=0.72, ge=0.3, le=1.0, description="Порог триграммного поиска по улице в PostgreSQL")
     auto_approve_threshold: float = Field(default=0.85, ge=0.5, le=1.0, description="Минимальная уверенность для автоперевода в ready_for_1c")
     use_local_gar: bool = Field(default=True, description="Использовать локальную таблицу ГАР/ФИАС")

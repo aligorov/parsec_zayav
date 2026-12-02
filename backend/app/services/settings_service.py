@@ -33,6 +33,7 @@ DEFAULT_SETTINGS: dict[str, dict[str, Any]] = {
     "address": {
         "dadata_mode": "suggest_ui_only",  # disabled | clean_auto | suggest_ui_only | suggest_hybrid
         "dadata_daily_limit": 10000,
+        "prefer_dadata": True,
         "pg_trgm_threshold": 0.72,
         "auto_approve_threshold": 0.85,
         "use_local_gar": True,
@@ -131,11 +132,11 @@ def _xor_keystream(secret_key: str, nonce: bytes, length: int) -> bytes:
     return bytes(out[:length])
 
 
-async def save_imap_password_override(db: AsyncSession, plain_password: str) -> None:
-    """Сохраняет пароль IMAP в app_settings в зашифрованном виде (AES-эквивалент stream+HMAC от ui_secret_key)."""
+async def _save_encrypted_secret_blob(db: AsyncSession, setting_key: str, plain_data: dict[str, str]) -> None:
+    """Шифрует и сохраняет словарь секретов в app_settings (stream+HMAC от ui_secret_key)."""
     cfg = get_config()
     nonce = os.urandom(16)
-    raw = plain_password.encode("utf-8")
+    raw = json.dumps(plain_data, ensure_ascii=False).encode("utf-8")
     stream = _xor_keystream(cfg.secrets.ui_secret_key, nonce, len(raw))
     cipher = bytes(a ^ b for a, b in zip(raw, stream))
     tag = hmac.new(cfg.secrets.ui_secret_key.encode("utf-8"), nonce + cipher, hashlib.sha256).digest()
@@ -144,13 +145,45 @@ async def save_imap_password_override(db: AsyncSession, plain_password: str) -> 
         "cipher": base64.b64encode(cipher).decode("ascii"),
         "tag": base64.b64encode(tag).decode("ascii"),
     }
-    await update_setting_group(db, "imap_secret", payload)
+    await update_setting_group(db, setting_key, payload)
+
+
+async def _load_encrypted_secret_blob(db: AsyncSession, setting_key: str) -> dict[str, str] | None:
+    """Расшифровывает словарь секретов из app_settings или возвращает None при отсутствии/неверном HMAC."""
+    cfg = get_config()
+    row = await db.get(AppSetting, setting_key)
+    if not (row and isinstance(row.value, dict) and row.value.get("cipher")):
+        return None
+    try:
+        nonce = base64.b64decode(row.value["nonce"])
+        cipher = base64.b64decode(row.value["cipher"])
+        tag = base64.b64decode(row.value["tag"])
+        expected_tag = hmac.new(
+            cfg.secrets.ui_secret_key.encode("utf-8"), nonce + cipher, hashlib.sha256
+        ).digest()
+        if not hmac.compare_digest(tag, expected_tag):
+            return None
+        stream = _xor_keystream(cfg.secrets.ui_secret_key, nonce, len(cipher))
+        decoded = bytes(a ^ b for a, b in zip(cipher, stream)).decode("utf-8")
+        parsed = json.loads(decoded)
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
+async def save_imap_password_override(db: AsyncSession, plain_password: str) -> None:
+    """Сохраняет пароль IMAP в app_settings в зашифрованном виде (AES-эквивалент stream+HMAC от ui_secret_key)."""
+    await _save_encrypted_secret_blob(db, "imap_secret", {"value": plain_password})
 
 
 async def resolve_imap_password(db: AsyncSession) -> str:
     """Возвращает пароль IMAP: приоритет у сохранённого через UI в БД, иначе /run/secrets/imap_password."""
     cfg = get_config()
+    blob = await _load_encrypted_secret_blob(db, "imap_secret")
+    if blob and isinstance(blob.get("value"), str):
+        return blob["value"]
     row = await db.get(AppSetting, "imap_secret")
+    # Обратная совместимость со старым форматом хранения единичного пароля (v1 без json-словаря)
     if row and isinstance(row.value, dict) and row.value.get("cipher"):
         try:
             nonce = base64.b64decode(row.value["nonce"])
@@ -161,10 +194,45 @@ async def resolve_imap_password(db: AsyncSession) -> str:
             ).digest()
             if hmac.compare_digest(tag, expected_tag):
                 stream = _xor_keystream(cfg.secrets.ui_secret_key, nonce, len(cipher))
-                return bytes(a ^ b for a, b in zip(cipher, stream)).decode("utf-8")
+                raw_text = bytes(a ^ b for a, b in zip(cipher, stream)).decode("utf-8")
+                if not raw_text.startswith("{"):
+                    return raw_text
         except Exception:
             pass
     return cfg.secrets.imap_password
+
+
+async def save_dadata_keys_override(
+    db: AsyncSession,
+    *,
+    api_key: str | None = None,
+    secret_key: str | None = None,
+    clear: bool = False,
+) -> None:
+    """Сохраняет API-ключ и Secret-ключ DaData в app_settings в зашифрованном виде."""
+    if clear:
+        await _save_encrypted_secret_blob(db, "dadata_secrets", {"api_key": "", "secret_key": ""})
+        return
+    current = await _load_encrypted_secret_blob(db, "dadata_secrets") or {}
+    next_api = api_key.strip() if api_key is not None and api_key.strip() else str(current.get("api_key") or "")
+    next_sec = (
+        secret_key.strip()
+        if secret_key is not None and secret_key.strip()
+        else str(current.get("secret_key") or "")
+    )
+    await _save_encrypted_secret_blob(db, "dadata_secrets", {"api_key": next_api, "secret_key": next_sec})
+
+
+async def resolve_dadata_keys(db: AsyncSession) -> tuple[str, str]:
+    """Возвращает (api_key, secret_key) DaData: приоритет у UI в БД, иначе /run/secrets/dadata_*."""
+    cfg = get_config()
+    blob = await _load_encrypted_secret_blob(db, "dadata_secrets") or {}
+    ui_api = str(blob.get("api_key") or "").strip()
+    ui_sec = str(blob.get("secret_key") or "").strip()
+    return (
+        ui_api or cfg.secrets.dadata_api_key,
+        ui_sec or cfg.secrets.dadata_secret_key,
+    )
 
 
 def open_imap_client(

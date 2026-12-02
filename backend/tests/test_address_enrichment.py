@@ -287,3 +287,228 @@ async def test_address_cleanup_org_guard_and_moscow_ranking(
     assert org_res.source == "unverified"
     assert org_res.confidence <= 0.1
     mock_fias.assert_not_awaited()
+
+
+def test_format_dadata_1c_administrative_dotted_addresses():
+    from app.services.address.dadata_client import format_dadata_1c_address
+
+    assert (
+        format_dadata_1c_address(
+            {
+                "postal_code": "119361",
+                "country": "Россия",
+                "region": "Москва",
+                "region_type": "г",
+                "region_with_type": "г Москва",
+                "city": "Москва",
+                "city_type": "г",
+                "city_with_type": "г Москва",
+                "street": "Никулинская",
+                "street_type": "ул",
+                "street_with_type": "ул Никулинская",
+                "house": "35",
+                "house_type": "д",
+                "block": "1",
+                "block_type": "стр",
+            }
+        )
+        == "г. Москва, ул. Никулинская, д. 35 стр. 1"
+    )
+
+    assert (
+        format_dadata_1c_address(
+            {
+                "postal_code": "196626",
+                "region": "Санкт-Петербург",
+                "region_type": "г",
+                "region_with_type": "г Санкт-Петербург",
+                "city": "Санкт-Петербург",
+                "settlement": "Шушары",
+                "settlement_type": "п",
+                "settlement_with_type": "п Шушары",
+                "street": "Московское",
+                "street_type": "ш",
+                "street_with_type": "Московское ш",
+                "house": "145",
+                "house_type": "д",
+                "block": "1",
+                "block_type": "стр",
+            }
+        )
+        == "г. Санкт-Петербург, п. Шушары, Московское ш., д. 145 стр. 1"
+    )
+
+    assert (
+        format_dadata_1c_address(
+            {
+                "postal_code": "141701",
+                "region": "Московская",
+                "region_type": "обл",
+                "region_with_type": "Московская обл",
+                "area": "Долгопрудный",
+                "area_type": "г.о.",
+                "city": "Долгопрудный",
+                "city_type": "г",
+                "city_with_type": "г Долгопрудный",
+                "street": "Промышленный",
+                "street_type": "пр-д",
+                "street_with_type": "Промышленный пр-д",
+                "house": "14",
+                "house_type": "д",
+            }
+        )
+        == "Московская обл., г. Долгопрудный, Промышленный пр-д, д. 14"
+    )
+
+    assert (
+        format_dadata_1c_address(
+            {},
+            "Россия, 143180, Московская обл, г Звенигород, Проектируемый проезд, д 10, вл 15",
+        )
+        == "Московская обл., г. Звенигород, Проектируемый пр-д, д. 10 влд. 15"
+    )
+
+
+async def test_dadata_priority_upgrade_and_fias_fallback(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+):
+    from app.services.settings_service import resolve_dadata_keys, save_dadata_keys_override, update_setting_group
+
+    # 1. Изначально в кэш попадает запись fias_public (пока ключей DaData нет)
+    mock_fias = AsyncMock(
+        return_value={
+            "normalized_address": "г. Санкт-Петербург, п. Шушары, ш. Московское, д. 145 стр. 1",
+            "fias_id": "ef9ec3c5-031e-4e93-9868-06403b253d7b",
+            "gar_object_id": 1001,
+            "postal_code": "196626",
+            "oktmo": "40376000",
+            "okato": "40294558000",
+            "confidence": 0.94,
+            "house_confirmed": True,
+            "raw": {},
+            "fias_details": {
+                "region": "Санкт-Петербург",
+                "region_type": "г.",
+                "settlement": "Шушары",
+                "settlement_type": "п.",
+                "street": "Московское",
+                "street_type": "ш.",
+                "house": "145",
+                "building": "1",
+                "house_fias_id": "ef9ec3c5-031e-4e93-9868-06403b253d7b",
+            },
+        }
+    )
+    monkeypatch.setattr("app.services.address.engine.resolve_via_fias_public", mock_fias)
+
+    first = await resolve_address(db_session, "г. Санкт-Петербург, Шушары Московское шоссе 145, строение 1")
+    assert first.source == "fias_public"
+
+    # 2. Задаём ключи DaData в БД (как из Web UI) и включаем clean_auto + prefer_dadata=True
+    await save_dadata_keys_override(db_session, api_key="test-dd-api", secret_key="test-dd-sec")
+    await update_setting_group(
+        db_session,
+        "address",
+        {"dadata_mode": "clean_auto", "prefer_dadata": True, "use_fias_public_api": True},
+    )
+    assert await resolve_dadata_keys(db_session) == ("test-dd-api", "test-dd-sec")
+
+    mock_clean = AsyncMock(
+        return_value={
+            "value": "г. Санкт-Петербург, п. Шушары, Московское ш., д. 145 стр. 1",
+            "qc": 0,
+            "qc_house": 2,
+            "fias_id": "ef9ec3c5-031e-4e93-9868-06403b253d7b",
+            "postal_code": "196626",
+            "oktmo": "40376000",
+            "okato": "40294558000",
+            "fias_details": {
+                "region": "Санкт-Петербург",
+                "region_type": "г.",
+                "settlement": "Шушары",
+                "settlement_type": "п.",
+                "street": "Московское",
+                "street_type": "ш.",
+                "house": "145",
+                "building": "1",
+                "house_fias_id": "ef9ec3c5-031e-4e93-9868-06403b253d7b",
+            },
+            "raw": {"qc": 0},
+        }
+    )
+    monkeypatch.setattr("app.services.address.engine.clean_address", mock_clean)
+
+    # При приоритете DaData старый fias_public-кэш обновляется через DaData БЕЗ повторного вызова ФИАС ФНС
+    mock_fias.reset_mock()
+    upgraded = await resolve_address(db_session, "г. Санкт-Петербург, Шушары Московское шоссе 145, строение 1")
+    assert upgraded.source == "dadata_clean"
+    assert upgraded.bsp_address["addressType"] == "Административный"
+    assert upgraded.normalized_address == "г. Санкт-Петербург, п. Шушары, Московское ш., д. 145 стр. 1"
+    mock_clean.assert_awaited_once()
+    mock_fias.assert_not_awaited()
+
+    # Повторный запрос берёт dadata_clean уже из кэша БЕЗ вызова API DaData
+    mock_clean.reset_mock()
+    cached_dd = await resolve_address(db_session, "г. Санкт-Петербург, Шушары Московское шоссе 145, строение 1")
+    assert cached_dd.source in ("cache_exact", "cache_trgm")
+    mock_clean.assert_not_awaited()
+
+    # 3. Если /clean недоступен (None), а /suggest находит адрес — срабатывает fallback на /suggest;
+    # если и /suggest пуст — срабатывает fallback на ФИАС ФНС.
+    monkeypatch.setattr("app.services.address.engine.clean_address", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        "app.services.address.engine.suggest_addresses",
+        AsyncMock(
+            return_value=[
+                {
+                    "value": "Московская обл., г. Долгопрудный, Промышленный пр-д, д. 14",
+                    "short_value": "Московская обл., г. Долгопрудный, Промышленный пр-д, д. 14",
+                    "fias_id": "22222222-2222-2222-2222-222222222222",
+                    "postal_code": "141701",
+                    "oktmo": "46716000",
+                    "okato": "46416000000",
+                    "fias_details": {
+                        "region": "Московская",
+                        "region_type": "обл.",
+                        "city": "Долгопрудный",
+                        "city_type": "г.",
+                        "street": "Промышленный",
+                        "street_type": "пр-д",
+                        "house": "14",
+                        "house_fias_id": "22222222-2222-2222-2222-222222222222",
+                    },
+                    "raw": {"value": "Московская обл, г Долгопрудный, Промышленный пр-д, д 14"},
+                }
+            ]
+        ),
+    )
+    via_suggest = await resolve_address(db_session, "Долгопрудный, Промышленный проезд, д. 14")
+    assert via_suggest.source == "dadata_suggest"
+    assert via_suggest.normalized_address == "Московская обл., г. Долгопрудный, Промышленный пр-д, д. 14"
+
+    # Неадресные строки компаний в DaData не отправляются
+    mock_suggest_spy = AsyncMock(return_value=[])
+    monkeypatch.setattr("app.services.address.engine.suggest_addresses", mock_suggest_spy)
+    bad = await resolve_address(db_session, "ТД Перекресток")
+    assert bad.source == "unverified"
+    mock_suggest_spy.assert_not_awaited()
+
+    # Fallback на ФИАС ФНС, когда DaData не вернула результат
+    mock_fias2 = AsyncMock(
+        return_value={
+            "normalized_address": "г. Москва, ул. Никулинская, д. 35 стр. 1",
+            "fias_id": "33333333-3333-3333-3333-333333333333",
+            "gar_object_id": 3003,
+            "postal_code": "119361",
+            "oktmo": "45328000",
+            "okato": "45268595000",
+            "confidence": 0.94,
+            "house_confirmed": True,
+            "raw": {},
+            "fias_details": {"house_fias_id": "33333333-3333-3333-3333-333333333333"},
+        }
+    )
+    monkeypatch.setattr("app.services.address.engine.resolve_via_fias_public", mock_fias2)
+    fb = await resolve_address(db_session, "119361, г. Москва, ул. Никулинская, д. 35, стр. 1")
+    assert fb.source == "fias_public"
+    mock_fias2.assert_awaited_once()

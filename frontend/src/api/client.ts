@@ -195,6 +195,12 @@ export interface AllSettings {
   address: {
     dadata_mode: string;
     dadata_daily_limit: number;
+    prefer_dadata?: boolean;
+    dadata_api_key?: string | null;
+    dadata_secret_key?: string | null;
+    clear_dadata_keys?: boolean;
+    dadata_api_key_configured?: boolean;
+    dadata_secret_key_configured?: boolean;
     pg_trgm_threshold: number;
     auto_approve_threshold: number;
     use_local_gar: boolean;
@@ -377,6 +383,16 @@ export const api = {
       "/api/v1/settings/imap/test",
       { method: "POST" }
     ),
+  testDadata: () =>
+    request<{
+      ok: boolean;
+      suggest_ok?: boolean;
+      clean_ok?: boolean;
+      secret_key_configured?: boolean;
+      sample_suggest?: string | null;
+      sample_clean?: string | null;
+      error?: string | null;
+    }>("/api/v1/settings/dadata/test", { method: "POST" }),
   listTokens: () => request<ApiToken[]>("/api/v1/settings/tokens"),
   createToken: (payload: { name: string; scope: string; expires_days?: number | null }) =>
     request<ApiTokenCreated>("/api/v1/settings/tokens", {

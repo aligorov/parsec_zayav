@@ -23,12 +23,15 @@ from app.schemas.settings import (
     OcrSettingsSchema,
     RetentionSettingsSchema,
 )
+from app.services.address.dadata_client import probe_dadata_connection
 from app.services.retention_service import cleanup_expired_orders
 from app.services.settings_service import (
     get_all_settings,
     get_setting_group,
     open_imap_client,
+    resolve_dadata_keys,
     resolve_imap_password,
+    save_dadata_keys_override,
     save_imap_password_override,
     update_setting_group,
 )
@@ -53,26 +56,39 @@ def _sanitize_imap_out(raw_imap: dict, has_password: bool) -> ImapSettingsSchema
     return ImapSettingsSchema.model_validate(clean)
 
 
+def _sanitize_address_out(
+    raw_addr: dict, has_api_key: bool, has_secret_key: bool
+) -> AddressSettingsSchema:
+    clean = dict(raw_addr)
+    clean["dadata_api_key"] = None
+    clean["dadata_secret_key"] = None
+    clean["clear_dadata_keys"] = False
+    clean["dadata_api_key_configured"] = has_api_key
+    clean["dadata_secret_key_configured"] = has_secret_key
+    return AddressSettingsSchema.model_validate(clean)
+
+
 @router.get(
     "",
     response_model=AllSettingsOut,
     summary="Получить текущие настройки системы",
-    description="Возвращает настройки IMAP (без пароля), адресного движка ФИАС/ГАР, OCR, политики хранения (Retention) и статус Docker Secrets.",
+    description="Возвращает настройки IMAP (без пароля), адресного движка ФИАС/ГАР/DaData (без ключей), OCR, политики хранения (Retention) и статус секретов.",
 )
 async def read_settings(db: AsyncSession = Depends(get_db)) -> AllSettingsOut:
     cfg = get_config()
     all_cfg = await get_all_settings(db)
     imap_pw = await resolve_imap_password(db)
+    dadata_api, dadata_sec = await resolve_dadata_keys(db)
     return AllSettingsOut(
         imap=_sanitize_imap_out(all_cfg["imap"], bool(imap_pw)),
-        address=AddressSettingsSchema.model_validate(all_cfg["address"]),
+        address=_sanitize_address_out(all_cfg["address"], bool(dadata_api), bool(dadata_sec)),
         ocr=OcrSettingsSchema.model_validate(all_cfg["ocr"]),
         retention=RetentionSettingsSchema.model_validate(all_cfg["retention"]),
         secrets_status={
             "db_password": bool(cfg.secrets.db_password),
             "imap_password": bool(imap_pw),
-            "dadata_api_key": bool(cfg.secrets.dadata_api_key),
-            "dadata_secret_key": bool(cfg.secrets.dadata_secret_key),
+            "dadata_api_key": bool(dadata_api),
+            "dadata_secret_key": bool(dadata_sec),
             "onec_api_key": bool(cfg.secrets.onec_api_key),
         },
     )
@@ -103,12 +119,42 @@ async def save_imap(
     return _sanitize_imap_out(updated, has_pw)
 
 
-@router.put("/address", response_model=AddressSettingsSchema, summary="Сохранить настройки адресного движка и ФИАС")
+@router.put(
+    "/address",
+    response_model=AddressSettingsSchema,
+    summary="Сохранить настройки адресного движка (DaData / ФИАС)",
+    description="Сохраняет режим DaData, приоритет провайдеров, пороги уверенности и (опционально) зашифрованные ключи DaData в PostgreSQL.",
+)
 async def save_address(
     payload: AddressSettingsSchema, db: AsyncSession = Depends(get_db)
 ) -> AddressSettingsSchema:
-    updated = await update_setting_group(db, "address", payload.model_dump())
-    return AddressSettingsSchema.model_validate(updated)
+    data = payload.model_dump()
+    new_api = data.pop("dadata_api_key", None)
+    new_sec = data.pop("dadata_secret_key", None)
+    clear_keys = bool(data.pop("clear_dadata_keys", False))
+    data.pop("dadata_api_key_configured", None)
+    data.pop("dadata_secret_key_configured", None)
+
+    if clear_keys or (new_api and new_api.strip()) or (new_sec and new_sec.strip()):
+        await save_dadata_keys_override(
+            db,
+            api_key=new_api,
+            secret_key=new_sec,
+            clear=clear_keys,
+        )
+
+    updated = await update_setting_group(db, "address", data)
+    dadata_api, dadata_sec = await resolve_dadata_keys(db)
+    return _sanitize_address_out(updated, bool(dadata_api), bool(dadata_sec))
+
+
+@router.post(
+    "/dadata/test",
+    summary="Проверить подключение и ключи DaData",
+    description="Выполняет тестовый запрос в DaData (/suggest и, при наличии Secret-ключа, /clean) и возвращает форматированный пример адреса.",
+)
+async def test_dadata_connection(db: AsyncSession = Depends(get_db)) -> dict:
+    return await probe_dadata_connection(db)
 
 
 @router.put("/ocr", response_model=OcrSettingsSchema, summary="Сохранить настройки OCR (RapidOCR / Tesseract)")

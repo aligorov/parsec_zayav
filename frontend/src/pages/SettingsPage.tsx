@@ -14,6 +14,17 @@ export const SettingsPage: React.FC = () => {
   const [imapPassword, setImapPassword] = useState("");
   const [allowedSendersText, setAllowedSendersText] = useState("");
   const [imapTest, setImapTest] = useState<{ ok: boolean; messages_in_folder?: number; error?: string } | null>(null);
+  const [dadataApiKey, setDadataApiKey] = useState("");
+  const [dadataSecretKey, setDadataSecretKey] = useState("");
+  const [dadataTest, setDadataTest] = useState<{
+    ok: boolean;
+    suggest_ok?: boolean;
+    clean_ok?: boolean;
+    secret_key_configured?: boolean;
+    sample_suggest?: string | null;
+    sample_clean?: string | null;
+    error?: string | null;
+  } | null>(null);
   const [cleanupMsg, setCleanupMsg] = useState<string | null>(null);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
 
@@ -409,7 +420,7 @@ export const SettingsPage: React.FC = () => {
       {/* Address Engine & OCR */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
-          <div className="text-xs font-semibold text-slate-200">Движок адресов (ФИАС / DaData)</div>
+          <div className="text-xs font-semibold text-slate-200">Движок адресов (DaData / ФИАС ФНС)</div>
           <div className="space-y-2">
             <div>
               <label className="text-[11px] text-slate-400">Режим DaData</label>
@@ -423,11 +434,73 @@ export const SettingsPage: React.FC = () => {
                 }
                 className="w-full mt-0.5 px-2.5 py-1.5 text-xs rounded-lg bg-slate-950 border border-slate-700 text-slate-100"
               >
-                <option value="suggest_ui_only">Только подсказки в Web UI (строго по оферте, 0₽)</option>
-                <option value="clean_auto">Авто-стандартизация (/clean) в воркере + подсказки в UI</option>
-                <option value="suggest_hybrid">Гибрид (/suggest) в воркере с проверкой дома</option>
+                <option value="clean_auto">Авто-стандартизация DaData (/clean, fallback на /suggest и ФИАС)</option>
+                <option value="suggest_hybrid">Гибрид DaData (/suggest в воркере до 10 000/сут + fallback ФИАС)</option>
+                <option value="suggest_ui_only">Только подсказки в Web UI (воркер идёт через ФИАС ФНС / кэш)</option>
                 <option value="disabled">Полностью автономно (кэш + локальный ГАР)</option>
               </select>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <div>
+                <label className="text-[11px] text-slate-400">
+                  DaData API-ключ{" "}
+                  <span className={settings.secrets_status.dadata_api_key ? "text-emerald-400" : "text-amber-400"}>
+                    {settings.secrets_status.dadata_api_key ? "(задан)" : "(не задан)"}
+                  </span>
+                </label>
+                <input
+                  type="password"
+                  value={dadataApiKey}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setDadataApiKey(val);
+                    if (val.trim() && settings.address.dadata_mode === "suggest_ui_only") {
+                      setSettings({
+                        ...settings,
+                        address: {
+                          ...settings.address,
+                          dadata_mode: dadataSecretKey.trim() ? "clean_auto" : "suggest_hybrid",
+                          prefer_dadata: true,
+                        },
+                      });
+                    }
+                  }}
+                  placeholder={
+                    settings.secrets_status.dadata_api_key
+                      ? "•••••• (оставьте пустым чтобы не менять)"
+                      : "Token из кабинета DaData..."
+                  }
+                  className="w-full mt-0.5 px-2.5 py-1.5 text-xs rounded-lg bg-slate-950 border border-slate-700 text-slate-100"
+                />
+              </div>
+              <div>
+                <label className="text-[11px] text-slate-400">
+                  DaData Secret-ключ (для /clean){" "}
+                  <span className={settings.secrets_status.dadata_secret_key ? "text-emerald-400" : "text-slate-500"}>
+                    {settings.secrets_status.dadata_secret_key ? "(задан)" : "(опционально)"}
+                  </span>
+                </label>
+                <input
+                  type="password"
+                  value={dadataSecretKey}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setDadataSecretKey(val);
+                    if (val.trim() && (settings.address.dadata_mode === "suggest_ui_only" || settings.address.dadata_mode === "suggest_hybrid")) {
+                      setSettings({
+                        ...settings,
+                        address: { ...settings.address, dadata_mode: "clean_auto", prefer_dadata: true },
+                      });
+                    }
+                  }}
+                  placeholder={
+                    settings.secrets_status.dadata_secret_key
+                      ? "•••••• (оставьте пустым чтобы не менять)"
+                      : "X-Secret для /clean (необязателен для /suggest)"
+                  }
+                  className="w-full mt-0.5 px-2.5 py-1.5 text-xs rounded-lg bg-slate-950 border border-slate-700 text-slate-100"
+                />
+              </div>
             </div>
             <div className="grid grid-cols-3 gap-2">
               <div>
@@ -480,6 +553,19 @@ export const SettingsPage: React.FC = () => {
               <label className="flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
                 <input
                   type="checkbox"
+                  checked={settings.address.prefer_dadata ?? true}
+                  onChange={(e) =>
+                    setSettings({
+                      ...settings,
+                      address: { ...settings.address, prefer_dadata: e.target.checked },
+                    })
+                  }
+                />
+                Приоритетно проверять адреса через DaData до ФИАС ФНС (формат 1С без г.о./вн.тер.г.)
+              </label>
+              <label className="flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
+                <input
+                  type="checkbox"
                   checked={settings.address.use_fias_public_api}
                   onChange={(e) =>
                     setSettings({
@@ -488,7 +574,7 @@ export const SettingsPage: React.FC = () => {
                     })
                   }
                 />
-                Проверять адреса через публичный ФИАС/ГАР ФНС (бесплатно)
+                Использовать публичный ФИАС/ГАР ФНС (fallback при отсутствии/ошибке DaData)
               </label>
               <label className="flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
                 <input
@@ -548,15 +634,79 @@ export const SettingsPage: React.FC = () => {
               </div>
             </div>
           </div>
-          <button
-            onClick={async () => {
-              await api.saveAddressSettings(settings.address);
-              notifySaved("Настройки адресов");
-            }}
-            className="px-3.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs inline-flex items-center gap-1.5 cursor-pointer"
-          >
-            <Save className="w-3.5 h-3.5" /> Сохранить адреса
-          </button>
+          {dadataTest && (
+            <div
+              className={`p-2.5 rounded-lg border text-[11px] space-y-1 ${
+                dadataTest.ok
+                  ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-300"
+                  : "bg-rose-500/10 border-rose-500/30 text-rose-300"
+              }`}
+            >
+              <div>
+                /suggest: {dadataTest.suggest_ok ? "OK" : "не работает"} • /clean:{" "}
+                {dadataTest.clean_ok ? "OK" : dadataTest.secret_key_configured ? "ошибка" : "ключ не задан"}
+              </div>
+              {dadataTest.sample_clean && <div>Пример (/clean): {dadataTest.sample_clean}</div>}
+              {!dadataTest.sample_clean && dadataTest.sample_suggest && (
+                <div>Пример (/suggest): {dadataTest.sample_suggest}</div>
+              )}
+              {dadataTest.error && <div className="text-amber-300">{dadataTest.error}</div>}
+            </div>
+          )}
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                onClick={async () => {
+                  await api.saveAddressSettings({
+                    ...settings.address,
+                    dadata_api_key: dadataApiKey || null,
+                    dadata_secret_key: dadataSecretKey || null,
+                  });
+                  setDadataApiKey("");
+                  setDadataSecretKey("");
+                  setSettings(await api.getSettings());
+                  setDadataTest(await api.testDadata());
+                }}
+                className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 border border-slate-700 cursor-pointer"
+              >
+                Сохранить и проверить DaData
+              </button>
+              {(settings.secrets_status.dadata_api_key || settings.secrets_status.dadata_secret_key) && (
+                <button
+                  onClick={async () => {
+                    await api.saveAddressSettings({
+                      ...settings.address,
+                      clear_dadata_keys: true,
+                    });
+                    setDadataApiKey("");
+                    setDadataSecretKey("");
+                    setDadataTest(null);
+                    setSettings(await api.getSettings());
+                    notifySaved("Сброс ключей DaData (БД)");
+                  }}
+                  className="px-2.5 py-1.5 rounded-lg bg-slate-950 hover:bg-slate-800 text-[11px] text-slate-400 border border-slate-800 cursor-pointer"
+                >
+                  Очистить ключи из БД
+                </button>
+              )}
+            </div>
+            <button
+              onClick={async () => {
+                await api.saveAddressSettings({
+                  ...settings.address,
+                  dadata_api_key: dadataApiKey || null,
+                  dadata_secret_key: dadataSecretKey || null,
+                });
+                setDadataApiKey("");
+                setDadataSecretKey("");
+                setSettings(await api.getSettings());
+                notifySaved("Настройки адресов и DaData");
+              }}
+              className="px-3.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <Save className="w-3.5 h-3.5" /> Сохранить адреса
+            </button>
+          </div>
         </div>
 
         <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
