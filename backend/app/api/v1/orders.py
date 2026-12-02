@@ -201,6 +201,29 @@ async def orders_stats(db: AsyncSession = Depends(get_db)) -> dict:
 
 
 @router.post(
+    "/quarantine/retry",
+    summary="Повторно запустить задачи из карантина",
+    description="Переводит задачи очереди обработки из статуса `quarantine` обратно в `pending` и уведомляет `parser_worker`.",
+)
+async def retry_quarantine_jobs(db: AsyncSession = Depends(get_db)) -> dict:
+    jobs = (
+        await db.execute(select(ProcessingJob).where(ProcessingJob.status == "quarantine"))
+    ).scalars().all()
+    for job in jobs:
+        job.status = "pending"
+        job.attempts = 0
+        job.locked_by = None
+        job.locked_at = None
+        job.last_error = None
+    if jobs:
+        await db.commit()
+        if db.bind and db.bind.dialect.name == "postgresql":
+            await db.execute(text("SELECT pg_notify('jobs_available', 'quarantine_retry')"))
+            await db.commit()
+    return {"retried_jobs": len(jobs)}
+
+
+@router.post(
     "/reparse-all",
     summary="Перепарсить все существующие заявки",
     description="Повторно применяет парсер таблиц и нормализатор адресов ко всем заявкам в базе (PDF-документы ставятся в очередь OCR-воркера).",

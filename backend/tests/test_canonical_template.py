@@ -15,6 +15,7 @@ from app.services.parsers.normalizer import (
     CANONICAL_HEADERS_ROW1,
     CANONICAL_HEADERS_ROW2,
     build_order_payload,
+    parse_decimal,
     parse_document_file,
 )
 
@@ -488,3 +489,100 @@ def test_scn_pdf_belmilk_recovery_and_excel_alt_loading_headers(tmp_path: Path):
     assert p_short.items[0].departure_date == "03.12.2026"
     assert p_short.items[0].arrival_date == "08.12.2026"
     assert p_short.items[0].temperature_regime == "+2 +4"
+
+
+def test_parse_decimal_never_glues_separate_numbers_or_dates():
+    assert parse_decimal("6 253 000") == Decimal("6253000")
+    assert parse_decimal("1 250,50 руб.") == Decimal("1250.50")
+    assert parse_decimal("740 / 6 253 000") == Decimal("740")
+    assert parse_decimal("20.5 кг (3 пал)") == Decimal("20.5")
+    assert parse_decimal("−18") == Decimal("-18")
+    assert parse_decimal("07.05.2026") is None
+
+
+async def test_order_service_clamps_overflow_numerics_long_strings_and_retries_quarantine(
+    api_client: AsyncClient,
+    db_session,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from sqlalchemy import select
+
+    from app.models.job import ProcessingJob
+    from app.models.mail import Attachment
+    from app.models.order import OrderItem
+    from app.services.order_service import process_attachment_to_order
+
+    monkeypatch.setattr(
+        "app.services.address.engine.resolve_via_fias_public",
+        AsyncMock(return_value=None),
+    )
+
+    xlsx_path = tmp_path / "overflow_and_long_strings.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(["Номер документа", "Вид перевозки", "Артикул", "Адрес разгрузки", "Паллет", "Количество", "Стоимость"])
+    long_article = "Перейдите по ссылке или укажите код на странице настроек. " * 5
+    long_doc_num = "DOC-" + ("9" * 200)
+    ws.append([
+        long_doc_num,
+        "Рефрижератор " * 20,
+        long_article,
+        "г. Москва, ул. Тверская, д. 7",
+        "9999999999999",
+        "1234567890123",
+        "6253000",
+    ])
+    wb.save(str(xlsx_path))
+
+    att = Attachment(
+        filename="overflow_and_long_strings.xlsx",
+        detected_format="xlsx",
+        sha256="0" * 64,
+        file_size=xlsx_path.stat().st_size,
+        storage_path=str(xlsx_path),
+        source_type="manual",
+    )
+    db_session.add(att)
+    await db_session.flush()
+    job = ProcessingJob(
+        attachment_id=att.id,
+        status="quarantine",
+        attempts=3,
+        last_error="numeric field overflow",
+    )
+    db_session.add(job)
+    await db_session.commit()
+
+    order = await process_attachment_to_order(db_session, att.id)
+    loaded_items = (
+        await db_session.execute(
+            select(OrderItem).where(OrderItem.order_id == order.id).order_by(OrderItem.line_no)
+        )
+    ).scalars().all()
+    assert len(loaded_items) == 1
+    it = loaded_items[0]
+    assert len(order.order_number or "") <= 128
+    assert len(it.document_number or "") <= 128
+    assert len(it.transport_type or "") <= 128
+    assert len(it.article or "") <= 128
+    assert it.pallets is None
+    assert it.quantity is None
+    assert it.cost == Decimal("6253000.00")
+    assert any("превысило предел БД" in w for w in order.parse_warnings)
+
+    cfg = get_config()
+    login_resp = await api_client.post(
+        "/api/v1/auth/login",
+        json={"username": cfg.security.ui_username, "password": cfg.secrets.ui_admin_password},
+    )
+    assert login_resp.status_code == 200
+    headers = {"Authorization": f"Bearer {login_resp.json()['access_token']}"}
+
+    retry_resp = await api_client.post("/api/v1/orders/quarantine/retry", headers=headers)
+    assert retry_resp.status_code == 200
+    assert retry_resp.json()["retried_jobs"] == 1
+    await db_session.refresh(job)
+    assert job.status == "pending"
+    assert job.attempts == 0
+    assert job.last_error is None

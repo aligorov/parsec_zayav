@@ -187,7 +187,7 @@ export const App: React.FC = () => {
         </div>
       </aside>
 
-      <main className="flex-1 p-5 md:p-6 overflow-auto">
+      <main className="flex-1 min-w-0 p-5 md:p-6 overflow-auto">
         {nav === "orders" && <OrdersPage />}
         {nav === "addresses" && <AddressesPage />}
         {nav === "profiles" && <ProfilesPage />}

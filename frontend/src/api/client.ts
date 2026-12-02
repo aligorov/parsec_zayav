@@ -294,11 +294,16 @@ export const api = {
       quarantine: Array<{ id: string; attachment_id: string; attempts: number; last_error: string | null }>;
     }>("/api/v1/orders/stats"),
 
-  listOrders: (filters: OrderFilterParams | string = "", qLegacy = "") => {
+  listOrders: (
+    filters: OrderFilterParams | string = "",
+    limit = 20,
+    offset = 0
+  ) => {
     const f: OrderFilterParams =
-      typeof filters === "string" ? { status: filters, q: qLegacy } : filters;
+      typeof filters === "string" ? { status: filters } : filters;
     const params = buildOrderFilterQuery(f);
-    params.set("limit", "100");
+    params.set("limit", String(limit));
+    params.set("offset", String(offset));
     return request<OrderSummary[]>(`/api/v1/orders?${params.toString()}`);
   },
   getOrder: (id: string) => request<OrderDetail>(`/api/v1/orders/${id}`),
@@ -320,6 +325,8 @@ export const api = {
     request<OrderDetail>(`/api/v1/orders/${id}/reparse`, { method: "POST" }),
   rejectOrder: (id: string) =>
     request<OrderDetail>(`/api/v1/orders/${id}/reject`, { method: "POST" }),
+  retryQuarantine: () =>
+    request<{ retried_jobs: number }>("/api/v1/orders/quarantine/retry", { method: "POST" }),
 
   suggestAddress: (q: string) =>
     request<AddressSuggest[]>(`/api/v1/addresses/suggest?q=${encodeURIComponent(q)}&count=6`),

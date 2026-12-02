@@ -32,6 +32,8 @@ export const OrdersPage: React.FC = () => {
   const [selectedOrderId, setSelectedOrderId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [copiedUrl, setCopiedUrl] = useState(false);
+  const [page, setPage] = useState(0);
+  const [pageSize, setPageSize] = useState(20);
   const fileRef = useRef<HTMLInputElement | null>(null);
 
   const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -57,11 +59,20 @@ export const OrdersPage: React.FC = () => {
     return `/api/v1/orders/export-canonical.${fmt}${qs ? `?${qs}` : ""}`;
   };
 
-  const load = async (overrideFilters?: OrderFilterParams) => {
+  const load = async (
+    overrideFilters?: OrderFilterParams,
+    overridePage?: number,
+    overridePageSize?: number
+  ) => {
     setLoading(true);
     try {
       const f = overrideFilters || currentFilters();
-      const [list, st] = await Promise.all([api.listOrders(f), api.stats()]);
+      const targetPage = overridePage !== undefined ? overridePage : page;
+      const targetSize = overridePageSize !== undefined ? overridePageSize : pageSize;
+      const [list, st] = await Promise.all([
+        api.listOrders(f, targetSize, targetPage * targetSize),
+        api.stats(),
+      ]);
       setOrders(list);
       setStats(st);
     } finally {
@@ -70,7 +81,8 @@ export const OrdersPage: React.FC = () => {
   };
 
   useEffect(() => {
-    load();
+    setPage(0);
+    load(undefined, 0);
   }, [statusFilter]);
 
   const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -148,11 +160,27 @@ export const OrdersPage: React.FC = () => {
       )}
 
       {stats && stats.quarantine.length > 0 && (
-        <div className="px-4 py-2.5 rounded-lg bg-rose-500/15 border border-rose-500/30 text-rose-200 text-xs flex items-center gap-2">
-          <AlertTriangle className="w-4 h-4 shrink-0" />
-          <span>
-            В карантине очереди задач: <strong>{stats.quarantine.length}</strong> файлов не удалось разобрать после {stats.quarantine[0].attempts} попыток ({stats.quarantine[0].last_error})
-          </span>
+        <div className="px-4 py-2.5 rounded-lg bg-rose-500/15 border border-rose-500/30 text-rose-200 text-xs flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span
+              className="truncate"
+              title={stats.quarantine[0].last_error || undefined}
+            >
+              В карантине очереди задач: <strong>{stats.quarantine.length}</strong> файлов не удалось разобрать после {stats.quarantine[0].attempts} попыток (
+              {((stats.quarantine[0].last_error || "").split("\n")[0] || "").slice(0, 180)})
+            </span>
+          </div>
+          <button
+            onClick={async () => {
+              const res = await api.retryQuarantine();
+              setNotice(`Повторно поставлено в очередь: ${res.retried_jobs}`);
+              setTimeout(() => load(), 1000);
+            }}
+            className="px-2.5 py-1 rounded bg-rose-600/30 hover:bg-rose-600/50 border border-rose-500/40 text-rose-100 text-[11px] shrink-0 cursor-pointer"
+          >
+            Повторить разбор
+          </button>
         </div>
       )}
 
@@ -183,7 +211,8 @@ export const OrdersPage: React.FC = () => {
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            load();
+            setPage(0);
+            load(undefined, 0);
           }}
           className="bg-slate-900/90 border border-slate-800 rounded-xl p-2.5 flex flex-wrap items-center gap-2"
         >
@@ -239,7 +268,8 @@ export const OrdersPage: React.FC = () => {
                 setDateTo("");
                 setAddrFilter("");
                 setQuery("");
-                load({ status: statusFilter, q: "", inn: "", departure_date_from: "", departure_date_to: "", address: "" });
+                setPage(0);
+                load({ status: statusFilter, q: "", inn: "", departure_date_from: "", departure_date_to: "", address: "" }, 0);
               }}
               className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 text-xs inline-flex items-center gap-1 cursor-pointer"
             >
@@ -257,7 +287,8 @@ export const OrdersPage: React.FC = () => {
               onClick={() => {
                 const sampleInn = orders.find((o) => o.counterparty_inn)?.counterparty_inn || "7718980630";
                 setInnFilter(sampleInn);
-                load({ ...currentFilters(), inn: sampleInn });
+                setPage(0);
+                load({ ...currentFilters(), inn: sampleInn }, 0);
               }}
               className="px-2 py-0.5 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700 text-sky-300 font-mono cursor-pointer"
             >
@@ -268,7 +299,8 @@ export const OrdersPage: React.FC = () => {
               onClick={() => {
                 setDateFrom("2026-12-01");
                 setDateTo("2026-12-31");
-                load({ ...currentFilters(), departure_date_from: "2026-12-01", departure_date_to: "2026-12-31" });
+                setPage(0);
+                load({ ...currentFilters(), departure_date_from: "2026-12-01", departure_date_to: "2026-12-31" }, 0);
               }}
               className="px-2 py-0.5 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700 text-sky-300 font-mono cursor-pointer"
             >
@@ -279,7 +311,8 @@ export const OrdersPage: React.FC = () => {
               onClick={() => {
                 const sampleAddr = "Москва";
                 setAddrFilter(sampleAddr);
-                load({ ...currentFilters(), address: sampleAddr });
+                setPage(0);
+                load({ ...currentFilters(), address: sampleAddr }, 0);
               }}
               className="px-2 py-0.5 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700 text-sky-300 font-mono cursor-pointer"
             >
@@ -291,7 +324,8 @@ export const OrdersPage: React.FC = () => {
                 onClick={() => {
                   const guid = orders[0].order_guid;
                   setQuery(guid);
-                  load({ ...currentFilters(), q: "", order_guid: guid });
+                  setPage(0);
+                  load({ ...currentFilters(), q: "", order_guid: guid }, 0);
                 }}
                 className="px-2 py-0.5 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700 text-emerald-300 font-mono cursor-pointer"
               >
@@ -303,8 +337,8 @@ export const OrdersPage: React.FC = () => {
             <span className="truncate max-w-md text-slate-500">
               {`/api/v1/orders?${(() => {
                 const p = buildOrderFilterQuery(currentFilters());
-                p.set("limit", "50");
-                p.set("offset", "0");
+                p.set("limit", String(pageSize));
+                p.set("offset", String(page * pageSize));
                 return p.toString();
               })()}`}
             </span>
@@ -312,8 +346,8 @@ export const OrdersPage: React.FC = () => {
               type="button"
               onClick={() => {
                 const p = buildOrderFilterQuery(currentFilters());
-                p.set("limit", "50");
-                p.set("offset", "0");
+                p.set("limit", String(pageSize));
+                p.set("offset", String(page * pageSize));
                 const fullUrl = `${window.location.origin}/api/v1/orders?${p.toString()}`;
                 navigator.clipboard?.writeText(fullUrl);
                 setCopiedUrl(true);
@@ -373,11 +407,14 @@ export const OrdersPage: React.FC = () => {
                     <td className="px-3 py-2.5">
                       <StatusBadge status={o.status} />
                     </td>
-                    <td className="px-3 py-2.5">
-                      <div className="font-medium text-slate-100">
+                    <td className="px-3 py-2.5 max-w-60">
+                      <div
+                        className="font-medium text-slate-100 truncate"
+                        title={o.order_number ? `№ ${o.order_number}` : o.subject || "Без номера"}
+                      >
                         {o.order_number ? `№ ${o.order_number}` : o.subject || "Без номера"}
                       </div>
-                      <div className="text-[11px] font-mono text-slate-400">
+                      <div className="text-[11px] font-mono text-slate-400 truncate">
                         {o.counterparty_inn ? `ИНН ${o.counterparty_inn}` : o.sender_email || "Ручная"}
                         {o.order_date ? ` · ${o.order_date}` : ""}
                       </div>
@@ -444,13 +481,61 @@ export const OrdersPage: React.FC = () => {
             </tbody>
           </table>
         </div>
+        <div className="px-3 py-2 bg-slate-950/60 border-t border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
+          <div className="flex items-center gap-2">
+            <span>
+              Стр. <strong className="text-slate-200">{page + 1}</strong> · показано{" "}
+              <strong className="text-slate-200">{orders.length}</strong>
+            </span>
+            <select
+              value={pageSize}
+              onChange={(e) => {
+                const nextSize = Number(e.target.value);
+                setPageSize(nextSize);
+                setPage(0);
+                load(undefined, 0, nextSize);
+              }}
+              className="px-2 py-1 rounded bg-slate-900 border border-slate-700 text-slate-200 text-xs"
+            >
+              <option value={20}>по 20</option>
+              <option value={50}>по 50</option>
+              <option value={100}>по 100</option>
+            </select>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              disabled={page === 0 || loading}
+              onClick={() => {
+                const prev = Math.max(0, page - 1);
+                setPage(prev);
+                load(undefined, prev);
+              }}
+              className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 border border-slate-700 text-slate-200 cursor-pointer disabled:cursor-not-allowed"
+            >
+              ← Назад
+            </button>
+            <button
+              type="button"
+              disabled={orders.length < pageSize || loading}
+              onClick={() => {
+                const next = page + 1;
+                setPage(next);
+                load(undefined, next);
+              }}
+              className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 border border-slate-700 text-slate-200 cursor-pointer disabled:cursor-not-allowed"
+            >
+              Вперёд →
+            </button>
+          </div>
+        </div>
       </div>
 
       {selectedOrderId && (
         <SplitReviewModal
           orderId={selectedOrderId}
           onClose={() => setSelectedOrderId(null)}
-          onSaved={load}
+          onSaved={() => load()}
         />
       )}
     </div>

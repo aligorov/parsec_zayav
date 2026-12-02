@@ -322,15 +322,33 @@ def sanitize_spreadsheet_cell(value: Any) -> str:
     return s
 
 
+_STANDALONE_DATETIME_RE = re.compile(
+    r"\b\d{1,2}[./-]\d{2}[./-]\d{2,4}\b|\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}:\d{2}(?::\d{2})?\b"
+)
+_FIRST_DECIMAL_RE = re.compile(
+    r"(?<![.\d])[-−]?(?:\d{1,3}(?:[\s\xa0]+\d{3})+|\d+)(?:[.,]\d+)?(?![.\d])"
+)
+
+
 def parse_decimal(val: str | None) -> Decimal | None:
     if not val:
         return None
-    cleaned = val.replace("\xa0", "").replace(" ", "").replace(",", ".")
-    cleaned = re.sub(r"[^\d.\-]", "", cleaned)
+    scrubbed = _STANDALONE_DATETIME_RE.sub(" ", val)
+    m = _FIRST_DECIMAL_RE.search(scrubbed)
+    if not m:
+        return None
+    cleaned = (
+        m.group(0)
+        .replace("−", "-")
+        .replace("\xa0", "")
+        .replace(" ", "")
+        .replace(",", ".")
+    )
     if not cleaned or cleaned in ("-", "."):
         return None
     try:
-        return Decimal(cleaned)
+        dec = Decimal(cleaned)
+        return dec if dec.is_finite() else None
     except InvalidOperation:
         return None
 

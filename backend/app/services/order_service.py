@@ -3,7 +3,7 @@ from __future__ import annotations
 import csv
 import io
 import uuid
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -72,6 +72,45 @@ async def _find_matching_profile(
         .limit(1)
     )
     return res.scalar_one_or_none()
+
+
+def _clip_str(val: str | None, max_len: int) -> str | None:
+    if val is None:
+        return None
+    cleaned = str(val).replace("\x00", "")
+    if not cleaned:
+        return None
+    return cleaned[:max_len]
+
+
+def _clamp_numeric(
+    val: Decimal | float | int | None,
+    precision: int,
+    scale: int,
+    field_label: str,
+    warnings: list[str],
+) -> Decimal | None:
+    if val is None:
+        return None
+    try:
+        dec = val if isinstance(val, Decimal) else Decimal(str(val))
+    except InvalidOperation:
+        return None
+    if not dec.is_finite():
+        return None
+    quant = Decimal(10) ** -scale
+    try:
+        q = dec.quantize(quant, rounding=ROUND_HALF_UP)
+    except InvalidOperation:
+        warnings.append(f"Числовое поле «{field_label}» ({val}) некорректно и было очищено")
+        return None
+    max_abs = (Decimal(10) ** (precision - scale)) - quant
+    if abs(q) > max_abs:
+        warnings.append(
+            f"Числовое поле «{field_label}» ({dec}) превысило предел БД и было очищено (исходное значение сохранено в raw_row)"
+        )
+        return None
+    return q
 
 
 async def process_attachment_to_order(
@@ -144,6 +183,7 @@ async def process_attachment_to_order(
 
     resolved_items: list[OrderItem] = []
     any_item_needs_review = False
+    overflow_warnings: list[str] = []
 
     for item in payload.items:
         orig_r = await _resolve_memo(item.origin_raw_address)
@@ -158,46 +198,54 @@ async def process_attachment_to_order(
 
         comment_parts = [p for p in (item.comment, orig_r.extracted_comment if orig_r else None, dest_r.extracted_comment if dest_r else None) if p]
         merged_item_comment = "; ".join(dict.fromkeys(comment_parts)) or None
+        safe_raw_row = (
+            {
+                str(k).replace("\x00", ""): (v.replace("\x00", "") if isinstance(v, str) else v)
+                for k, v in (item.raw_row or {}).items()
+            }
+            if item.raw_row
+            else {}
+        )
 
         resolved_items.append(
             OrderItem(
                 line_no=item.line_no,
-                customer_inn=item.customer_inn,
-                row_num_raw=item.row_num_raw,
-                document_number=item.document_number,
-                transport_type=item.transport_type,
-                origin_raw_address=item.origin_raw_address,
+                customer_inn=_clip_str(item.customer_inn, 16),
+                row_num_raw=_clip_str(item.row_num_raw, 32),
+                document_number=_clip_str(item.document_number, 128),
+                transport_type=_clip_str(item.transport_type, 128),
+                origin_raw_address=item.origin_raw_address.replace("\x00", "") if item.origin_raw_address else None,
                 origin_normalized_address=orig_r.normalized_address if orig_r else None,
                 origin_confidence=orig_r.confidence if orig_r else None,
-                origin_source=orig_r.source if orig_r else None,
-                origin_fias_id=orig_r.fias_id if orig_r else None,
-                origin_postal_code=orig_r.postal_code if orig_r else None,
+                origin_source=_clip_str(orig_r.source, 32) if orig_r else None,
+                origin_fias_id=_clip_str(orig_r.fias_id, 36) if orig_r else None,
+                origin_postal_code=_clip_str(orig_r.postal_code, 10) if orig_r else None,
                 origin_fias_details=orig_r.fias_details if orig_r else {},
                 origin_bsp_address=orig_r.bsp_address if orig_r else {},
-                departure_date=item.departure_date,
-                consignee=item.consignee,
-                raw_address=item.raw_address,
+                departure_date=_clip_str(item.departure_date, 64),
+                consignee=_clip_str(item.consignee, 512),
+                raw_address=item.raw_address.replace("\x00", "") if item.raw_address else None,
                 normalized_address=dest_r.normalized_address if dest_r else None,
                 address_confidence=dest_r.confidence if dest_r else None,
-                dest_source=dest_r.source if dest_r else None,
-                fias_id=dest_r.fias_id if dest_r else None,
-                dest_postal_code=dest_r.postal_code if dest_r else None,
+                dest_source=_clip_str(dest_r.source, 32) if dest_r else None,
+                fias_id=_clip_str(dest_r.fias_id, 36) if dest_r else None,
+                dest_postal_code=_clip_str(dest_r.postal_code, 10) if dest_r else None,
                 dest_fias_details=dest_r.fias_details if dest_r else {},
                 bsp_address=dest_r.bsp_address if dest_r else {},
-                arrival_date=item.arrival_date,
-                pallets=item.pallets,
-                weight_kg=item.weight_kg,
-                volume_m3=item.volume_m3,
-                temperature_regime=item.temperature_regime,
-                cost=item.cost,
-                comment=merged_item_comment,
-                article=item.article,
-                name=item.name,
-                unit=item.unit,
-                quantity=item.quantity,
-                price=item.price,
-                total=item.total,
-                raw_row=item.raw_row,
+                arrival_date=_clip_str(item.arrival_date, 64),
+                pallets=_clamp_numeric(item.pallets, 12, 2, "Паллеты", overflow_warnings),
+                weight_kg=_clamp_numeric(item.weight_kg, 14, 3, "Вес (кг)", overflow_warnings),
+                volume_m3=_clamp_numeric(item.volume_m3, 14, 4, "Объём (м³)", overflow_warnings),
+                temperature_regime=_clip_str(item.temperature_regime, 64),
+                cost=_clamp_numeric(item.cost, 14, 2, "Стоимость", overflow_warnings),
+                comment=merged_item_comment.replace("\x00", "") if merged_item_comment else None,
+                article=_clip_str(item.article, 128),
+                name=(item.name or "").replace("\x00", ""),
+                unit=_clip_str(item.unit, 32),
+                quantity=_clamp_numeric(item.quantity, 14, 4, "Количество", overflow_warnings),
+                price=_clamp_numeric(item.price, 14, 2, "Цена", overflow_warnings),
+                total=_clamp_numeric(item.total, 14, 2, "Сумма", overflow_warnings),
+                raw_row=safe_raw_row,
             )
         )
 
@@ -246,38 +294,41 @@ async def process_attachment_to_order(
     order.status = order_status
     if order.onec_status != "imported":
         order.onec_status = "pending"
-    order.order_number = payload.order_number
-    order.order_date = payload.order_date
-    order.sender_email = sender_email
-    order.subject = email.subject if email else attachment.filename
-    order.counterparty_inn = payload.counterparty_inn
-    order.counterparty_name = payload.counterparty_name
+    order.order_number = _clip_str(payload.order_number, 128)
+    order.order_date = _clip_str(payload.order_date, 64)
+    order.sender_email = _clip_str(sender_email, 320)
+    order.subject = (email.subject if email else attachment.filename) or None
+    order.counterparty_inn = _clip_str(payload.counterparty_inn, 16)
+    order.counterparty_name = _clip_str(payload.counterparty_name, 512)
     order.delivery_comment = merged_doc_comments
 
     order.origin_raw_address = doc_origin_res.raw_address if doc_origin_res else None
     order.origin_normalized_address = doc_origin_res.normalized_address if doc_origin_res else None
     order.origin_confidence = doc_origin_res.confidence if doc_origin_res else 0.0
-    order.origin_source = doc_origin_res.source if doc_origin_res else "none"
-    order.origin_fias_id = doc_origin_res.fias_id if doc_origin_res else None
-    order.origin_postal_code = doc_origin_res.postal_code if doc_origin_res else None
+    order.origin_source = _clip_str(doc_origin_res.source, 32) if doc_origin_res else "none"
+    order.origin_fias_id = _clip_str(doc_origin_res.fias_id, 36) if doc_origin_res else None
+    order.origin_postal_code = _clip_str(doc_origin_res.postal_code, 10) if doc_origin_res else None
     order.origin_bsp_address = doc_origin_res.bsp_address if doc_origin_res else {}
 
     order.raw_address = doc_dest_res.raw_address if doc_dest_res else None
     order.cleaned_address = doc_dest_res.cleaned_address if doc_dest_res else None
     order.normalized_address = doc_dest_res.normalized_address if doc_dest_res else None
     order.address_confidence = doc_dest_res.confidence if doc_dest_res else 0.0
-    order.address_source = doc_dest_res.source if doc_dest_res else "none"
-    order.fias_id = doc_dest_res.fias_id if doc_dest_res else None
+    order.address_source = _clip_str(doc_dest_res.source, 32) if doc_dest_res else "none"
+    order.fias_id = _clip_str(doc_dest_res.fias_id, 36) if doc_dest_res else None
     order.gar_object_id = doc_dest_res.gar_object_id if doc_dest_res else None
-    order.postal_code = doc_dest_res.postal_code if doc_dest_res else None
-    order.oktmo = doc_dest_res.oktmo if doc_dest_res else None
-    order.okato = doc_dest_res.okato if doc_dest_res else None
+    order.postal_code = _clip_str(doc_dest_res.postal_code, 10) if doc_dest_res else None
+    order.oktmo = _clip_str(doc_dest_res.oktmo, 16) if doc_dest_res else None
+    order.okato = _clip_str(doc_dest_res.okato, 16) if doc_dest_res else None
     dest_details_saved = dict(doc_dest_res.fias_details) if doc_dest_res else {}
     dest_details_saved["origin_validation_issues"] = doc_origin_res.issues if doc_origin_res else []
     order.fias_details = dest_details_saved
     order.bsp_address = doc_dest_res.bsp_address if doc_dest_res else {}
 
     all_warnings = list(payload.warnings)
+    for ow in overflow_warnings:
+        if ow not in all_warnings:
+            all_warnings.append(ow)
     for label, res_obj in (("Отправление", doc_origin_res), ("Разгрузка", doc_dest_res)):
         if res_obj and res_obj.issues:
             summary = f"{label}: " + "; ".join(res_obj.issues[:3])
