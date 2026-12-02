@@ -753,6 +753,22 @@ export const SettingsPage: React.FC = () => {
                 />
               </div>
             </div>
+            <div>
+              <label className="text-[11px] text-slate-400">
+                Парсить заявки с датой отправления не ранее (ДД.ММ.ГГГГ, пусто — без фильтра)
+              </label>
+              <input
+                value={settings.ocr.min_order_date || ""}
+                onChange={(e) =>
+                  setSettings({
+                    ...settings,
+                    ocr: { ...settings.ocr, min_order_date: e.target.value },
+                  })
+                }
+                placeholder="01.12.2026"
+                className="w-full mt-0.5 px-2.5 py-1.5 text-xs rounded bg-slate-950 border border-slate-700 text-slate-100 font-mono"
+              />
+            </div>
           </div>
           <button
             onClick={async () => {

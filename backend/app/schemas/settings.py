@@ -83,6 +83,10 @@ class OcrSettingsSchema(BaseModel):
     engine: str = "auto"
     dpi: int = 200
     min_text_chars_per_page: int = 30
+    min_order_date: str = Field(
+        default="01.12.2026",
+        description="Минимальная дата отправления заявки после парсинга (ДД.ММ.ГГГГ; пусто — без ограничения)",
+    )
 
 
 class RetentionSettingsSchema(BaseModel):

@@ -60,6 +60,8 @@ export interface OrderItem {
   quantity: number | null;
   price: number | null;
   total: number | null;
+  is_duplicate?: boolean;
+  duplicate_of_order_id?: string | null;
 }
 
 export interface OrderSummary {
@@ -68,6 +70,8 @@ export interface OrderSummary {
   sync_seq: number;
   attachment_id: string;
   status: string;
+  is_duplicate?: boolean;
+  duplicate_of_order_id?: string | null;
   onec_status: string;
   onec_guid: string | null;
   onec_number: string | null;
@@ -215,6 +219,7 @@ export interface AllSettings {
     engine: string;
     dpi: number;
     min_text_chars_per_page: number;
+    min_order_date: string;
   };
   retention: {
     enabled: boolean;
@@ -226,6 +231,7 @@ export interface AllSettings {
 
 export interface OrderFilterParams {
   status?: string;
+  is_duplicate?: string;
   q?: string;
   order_guid?: string;
   row_guid?: string;
@@ -241,6 +247,7 @@ export interface OrderFilterParams {
 export function buildOrderFilterQuery(filters: OrderFilterParams): URLSearchParams {
   const params = new URLSearchParams();
   if (filters.status) params.set("status", filters.status);
+  if (filters.is_duplicate) params.set("is_duplicate", filters.is_duplicate);
   if (filters.q?.trim()) params.set("q", filters.q.trim());
   if (filters.order_guid?.trim()) params.set("order_guid", filters.order_guid.trim());
   if (filters.row_guid?.trim()) params.set("row_guid", filters.row_guid.trim());
@@ -290,6 +297,7 @@ export const api = {
   stats: () =>
     request<{
       orders_by_status: Record<string, number>;
+      duplicates_count?: number;
       jobs_by_status: Record<string, number>;
       quarantine: Array<{ id: string; attachment_id: string; attempts: number; last_error: string | null }>;
     }>("/api/v1/orders/stats"),
@@ -325,6 +333,11 @@ export const api = {
     request<OrderDetail>(`/api/v1/orders/${id}/reparse`, { method: "POST" }),
   rejectOrder: (id: string) =>
     request<OrderDetail>(`/api/v1/orders/${id}/reject`, { method: "POST" }),
+  setOrderDuplicate: (id: string, isDuplicate: boolean) =>
+    request<OrderDetail>(
+      `/api/v1/orders/${id}/duplicate?is_duplicate=${isDuplicate ? "true" : "false"}`,
+      { method: "POST" }
+    ),
   retryQuarantine: () =>
     request<{ retried_jobs: number }>("/api/v1/orders/quarantine/retry", { method: "POST" }),
 

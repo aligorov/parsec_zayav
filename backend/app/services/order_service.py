@@ -20,6 +20,8 @@ from app.services.address.bsp_builder import build_bsp_address
 from app.services.address.engine import AddressResolution, resolve_address, upsert_address_cache
 from app.services.address.enricher import validate_address_completeness
 from app.services.address.preprocessor import preprocess_address
+from app.services.dedup_service import apply_duplicate_check
+from app.services.order_filters import parse_ru_date
 from app.services.parsers.email_body_parser import parse_email_body
 from app.services.parsers.normalizer import (
     CANONICAL_HEADERS_ROW1,
@@ -162,6 +164,45 @@ async def process_attachment_to_order(
     else:
         payload = initial_payload
 
+    min_order_date_raw = str(ocr_cfg.get("min_order_date", "01.12.2026") or "").strip()
+    cutoff_date = parse_ru_date(min_order_date_raw)
+    date_warnings: list[str] = []
+    date_rejected_all = False
+    if cutoff_date is not None:
+        cutoff_label = cutoff_date.strftime("%d.%m.%Y")
+        orig_items_count = len(payload.items)
+        if orig_items_count > 0:
+            kept_items = []
+            for it in payload.items:
+                eff_dt = parse_ru_date(it.departure_date) or parse_ru_date(payload.order_date)
+                if eff_dt is None or eff_dt >= cutoff_date:
+                    it.line_no = len(kept_items) + 1
+                    kept_items.append(it)
+            skipped_old = orig_items_count - len(kept_items)
+            if not kept_items:
+                date_rejected_all = True
+                date_warnings.append(
+                    f"Заявка отклонена: дата отправления всех строк раньше {cutoff_label}"
+                )
+            elif skipped_old > 0:
+                payload.items = kept_items
+                kept_origins = [it.origin_raw_address for it in kept_items if it.origin_raw_address]
+                kept_dests = [it.raw_address for it in kept_items if it.raw_address]
+                if kept_origins:
+                    payload.origin_raw_address = kept_origins[0]
+                if kept_dests:
+                    payload.raw_address = kept_dests[0]
+                date_warnings.append(
+                    f"Пропущено строк с датой отправления ранее {cutoff_label}: {skipped_old}"
+                )
+        else:
+            doc_dt = parse_ru_date(payload.order_date)
+            if doc_dt is not None and doc_dt < cutoff_date:
+                date_rejected_all = True
+                date_warnings.append(
+                    f"Заявка отклонена: дата документа ({payload.order_date}) раньше {cutoff_label}"
+                )
+
     # Дедупликация разрешения адресов внутри одного документа (отправления и разгрузки)
     context_hints = {
         "filename": attachment.filename,
@@ -178,86 +219,93 @@ async def process_attachment_to_order(
             memo[key] = await resolve_address(db, key, context_hints=context_hints)
         return memo[key]
 
-    doc_origin_res = await _resolve_memo(payload.origin_raw_address)
-    doc_dest_res = await _resolve_memo(payload.raw_address)
-
     resolved_items: list[OrderItem] = []
     any_item_needs_review = False
     overflow_warnings: list[str] = []
 
-    for item in payload.items:
-        orig_r = await _resolve_memo(item.origin_raw_address)
-        dest_r = await _resolve_memo(item.raw_address)
+    if date_rejected_all:
+        doc_origin_res = None
+        doc_dest_res = None
+    else:
+        doc_origin_res = await _resolve_memo(payload.origin_raw_address)
+        doc_dest_res = await _resolve_memo(payload.raw_address)
 
-        if orig_r and orig_r.needs_review:
-            any_item_needs_review = True
-        if dest_r and dest_r.needs_review:
-            any_item_needs_review = True
-        if not orig_r and not dest_r:
-            any_item_needs_review = True
+        for item in payload.items:
+            orig_r = await _resolve_memo(item.origin_raw_address)
+            dest_r = await _resolve_memo(item.raw_address)
 
-        comment_parts = [p for p in (item.comment, orig_r.extracted_comment if orig_r else None, dest_r.extracted_comment if dest_r else None) if p]
-        merged_item_comment = "; ".join(dict.fromkeys(comment_parts)) or None
-        safe_raw_row = (
-            {
-                str(k).replace("\x00", ""): (v.replace("\x00", "") if isinstance(v, str) else v)
-                for k, v in (item.raw_row or {}).items()
-            }
-            if item.raw_row
-            else {}
-        )
+            if orig_r and orig_r.needs_review:
+                any_item_needs_review = True
+            if dest_r and dest_r.needs_review:
+                any_item_needs_review = True
+            if not orig_r and not dest_r:
+                any_item_needs_review = True
 
-        resolved_items.append(
-            OrderItem(
-                line_no=item.line_no,
-                customer_inn=_clip_str(item.customer_inn, 16),
-                row_num_raw=_clip_str(item.row_num_raw, 32),
-                document_number=_clip_str(item.document_number, 128),
-                transport_type=_clip_str(item.transport_type, 128),
-                origin_raw_address=item.origin_raw_address.replace("\x00", "") if item.origin_raw_address else None,
-                origin_normalized_address=orig_r.normalized_address if orig_r else None,
-                origin_confidence=orig_r.confidence if orig_r else None,
-                origin_source=_clip_str(orig_r.source, 32) if orig_r else None,
-                origin_fias_id=_clip_str(orig_r.fias_id, 36) if orig_r else None,
-                origin_postal_code=_clip_str(orig_r.postal_code, 10) if orig_r else None,
-                origin_fias_details=orig_r.fias_details if orig_r else {},
-                origin_bsp_address=orig_r.bsp_address if orig_r else {},
-                departure_date=_clip_str(item.departure_date, 64),
-                consignee=_clip_str(item.consignee, 512),
-                raw_address=item.raw_address.replace("\x00", "") if item.raw_address else None,
-                normalized_address=dest_r.normalized_address if dest_r else None,
-                address_confidence=dest_r.confidence if dest_r else None,
-                dest_source=_clip_str(dest_r.source, 32) if dest_r else None,
-                fias_id=_clip_str(dest_r.fias_id, 36) if dest_r else None,
-                dest_postal_code=_clip_str(dest_r.postal_code, 10) if dest_r else None,
-                dest_fias_details=dest_r.fias_details if dest_r else {},
-                bsp_address=dest_r.bsp_address if dest_r else {},
-                arrival_date=_clip_str(item.arrival_date, 64),
-                pallets=_clamp_numeric(item.pallets, 12, 2, "Паллеты", overflow_warnings),
-                weight_kg=_clamp_numeric(item.weight_kg, 14, 3, "Вес (кг)", overflow_warnings),
-                volume_m3=_clamp_numeric(item.volume_m3, 14, 4, "Объём (м³)", overflow_warnings),
-                temperature_regime=_clip_str(item.temperature_regime, 64),
-                cost=_clamp_numeric(item.cost, 14, 2, "Стоимость", overflow_warnings),
-                comment=merged_item_comment.replace("\x00", "") if merged_item_comment else None,
-                article=_clip_str(item.article, 128),
-                name=(item.name or "").replace("\x00", ""),
-                unit=_clip_str(item.unit, 32),
-                quantity=_clamp_numeric(item.quantity, 14, 4, "Количество", overflow_warnings),
-                price=_clamp_numeric(item.price, 14, 2, "Цена", overflow_warnings),
-                total=_clamp_numeric(item.total, 14, 2, "Сумма", overflow_warnings),
-                raw_row=safe_raw_row,
+            comment_parts = [p for p in (item.comment, orig_r.extracted_comment if orig_r else None, dest_r.extracted_comment if dest_r else None) if p]
+            merged_item_comment = "; ".join(dict.fromkeys(comment_parts)) or None
+            safe_raw_row = (
+                {
+                    str(k).replace("\x00", ""): (v.replace("\x00", "") if isinstance(v, str) else v)
+                    for k, v in (item.raw_row or {}).items()
+                }
+                if item.raw_row
+                else {}
             )
-        )
+
+            resolved_items.append(
+                OrderItem(
+                    line_no=item.line_no,
+                    customer_inn=_clip_str(item.customer_inn, 16),
+                    row_num_raw=_clip_str(item.row_num_raw, 32),
+                    document_number=_clip_str(item.document_number, 128),
+                    transport_type=_clip_str(item.transport_type, 128),
+                    origin_raw_address=item.origin_raw_address.replace("\x00", "") if item.origin_raw_address else None,
+                    origin_normalized_address=orig_r.normalized_address if orig_r else None,
+                    origin_confidence=orig_r.confidence if orig_r else None,
+                    origin_source=_clip_str(orig_r.source, 32) if orig_r else None,
+                    origin_fias_id=_clip_str(orig_r.fias_id, 36) if orig_r else None,
+                    origin_postal_code=_clip_str(orig_r.postal_code, 10) if orig_r else None,
+                    origin_fias_details=orig_r.fias_details if orig_r else {},
+                    origin_bsp_address=orig_r.bsp_address if orig_r else {},
+                    departure_date=_clip_str(item.departure_date, 64),
+                    consignee=_clip_str(item.consignee, 512),
+                    raw_address=item.raw_address.replace("\x00", "") if item.raw_address else None,
+                    normalized_address=dest_r.normalized_address if dest_r else None,
+                    address_confidence=dest_r.confidence if dest_r else None,
+                    dest_source=_clip_str(dest_r.source, 32) if dest_r else None,
+                    fias_id=_clip_str(dest_r.fias_id, 36) if dest_r else None,
+                    dest_postal_code=_clip_str(dest_r.postal_code, 10) if dest_r else None,
+                    dest_fias_details=dest_r.fias_details if dest_r else {},
+                    bsp_address=dest_r.bsp_address if dest_r else {},
+                    arrival_date=_clip_str(item.arrival_date, 64),
+                    pallets=_clamp_numeric(item.pallets, 12, 2, "Паллеты", overflow_warnings),
+                    weight_kg=_clamp_numeric(item.weight_kg, 14, 3, "Вес (кг)", overflow_warnings),
+                    volume_m3=_clamp_numeric(item.volume_m3, 14, 4, "Объём (м³)", overflow_warnings),
+                    temperature_regime=_clip_str(item.temperature_regime, 64),
+                    cost=_clamp_numeric(item.cost, 14, 2, "Стоимость", overflow_warnings),
+                    comment=merged_item_comment.replace("\x00", "") if merged_item_comment else None,
+                    article=_clip_str(item.article, 128),
+                    name=(item.name or "").replace("\x00", ""),
+                    unit=_clip_str(item.unit, 32),
+                    quantity=_clamp_numeric(item.quantity, 14, 4, "Количество", overflow_warnings),
+                    price=_clamp_numeric(item.price, 14, 2, "Цена", overflow_warnings),
+                    total=_clamp_numeric(item.total, 14, 2, "Сумма", overflow_warnings),
+                    raw_row=safe_raw_row,
+                )
+            )
 
     addr_cfg = await get_setting_group(db, "address")
     auto_send_to_1c = bool(addr_cfg.get("auto_send_to_1c", False))
 
-    doc_origin_needs_review = bool(doc_origin_res and doc_origin_res.needs_review)
-    doc_dest_needs_review = bool(doc_dest_res and doc_dest_res.needs_review) or (not doc_dest_res and not doc_origin_res)
-    needs_review = doc_origin_needs_review or doc_dest_needs_review or any_item_needs_review or len(resolved_items) == 0
-    if auto_send_to_1c and len(resolved_items) > 0:
-        needs_review = False
-    order_status = "needs_review" if needs_review else "ready_for_1c"
+    if date_rejected_all:
+        order_status = "rejected"
+    else:
+        doc_origin_needs_review = bool(doc_origin_res and doc_origin_res.needs_review)
+        doc_dest_needs_review = bool(doc_dest_res and doc_dest_res.needs_review) or (not doc_dest_res and not doc_origin_res)
+        needs_review = doc_origin_needs_review or doc_dest_needs_review or any_item_needs_review or len(resolved_items) == 0
+        if auto_send_to_1c and len(resolved_items) > 0:
+            needs_review = False
+        order_status = "needs_review" if needs_review else "ready_for_1c"
 
     order: Order | None = None
     if existing_order_id:
@@ -326,21 +374,26 @@ async def process_attachment_to_order(
     order.bsp_address = doc_dest_res.bsp_address if doc_dest_res else {}
 
     all_warnings = list(payload.warnings)
-    for ow in overflow_warnings:
-        if ow not in all_warnings:
-            all_warnings.append(ow)
+    for w in (*date_warnings, *overflow_warnings):
+        if w not in all_warnings:
+            all_warnings.append(w)
     for label, res_obj in (("Отправление", doc_origin_res), ("Разгрузка", doc_dest_res)):
         if res_obj and res_obj.issues:
             summary = f"{label}: " + "; ".join(res_obj.issues[:3])
             if summary not in all_warnings:
                 all_warnings.append(summary)
 
-    order.preview_data = payload.preview_data
-    order.parse_warnings = all_warnings
-
     for oi in resolved_items:
         oi.order_id = order.id
         db.add(oi)
+
+    _is_dup, _orig_id, dup_warnings = await apply_duplicate_check(db, order, resolved_items)
+    for dw in dup_warnings:
+        if dw not in all_warnings:
+            all_warnings.append(dw)
+
+    order.preview_data = payload.preview_data
+    order.parse_warnings = all_warnings
 
     await db.commit()
     await db.refresh(order)
@@ -475,6 +528,7 @@ async def apply_manual_review(
                 fias_details=orig_details,
             )
 
+    reviewed_items: list[OrderItem] = []
     if patch.items is not None:
         await db.execute(delete(OrderItem).where(OrderItem.order_id == order.id))
         for idx, item_in in enumerate(patch.items, start=1):
@@ -528,54 +582,67 @@ async def apply_manual_review(
                         fias_details=d_det,
                     )
 
-            db.add(
-                OrderItem(
-                    order_id=order.id,
-                    line_no=idx,
-                    customer_inn=item_in.customer_inn,
-                    row_num_raw=item_in.row_num_raw or str(idx),
-                    document_number=item_in.document_number,
-                    transport_type=item_in.transport_type,
-                    origin_raw_address=item_in.origin_raw_address,
-                    origin_normalized_address=item_in.origin_normalized_address,
-                    origin_confidence=1.0 if item_in.origin_normalized_address else None,
-                    origin_source="manual" if item_in.origin_normalized_address else None,
-                    origin_fias_id=item_in.origin_fias_id,
-                    origin_postal_code=item_in.origin_postal_code,
-                    origin_fias_details=item_in.origin_fias_details or {},
-                    origin_bsp_address=orig_bsp_row,
-                    departure_date=item_in.departure_date,
-                    consignee=item_in.consignee,
-                    raw_address=item_in.raw_address,
-                    normalized_address=item_in.normalized_address,
-                    address_confidence=1.0 if item_in.normalized_address else None,
-                    dest_source="manual" if item_in.normalized_address else None,
-                    fias_id=item_in.fias_id,
-                    dest_postal_code=item_in.dest_postal_code,
-                    dest_fias_details=item_in.dest_fias_details or {},
-                    bsp_address=dest_bsp_row,
-                    arrival_date=item_in.arrival_date,
-                    pallets=item_in.pallets,
-                    weight_kg=item_in.weight_kg,
-                    volume_m3=item_in.volume_m3,
-                    temperature_regime=normalize_temperature_regime(item_in.temperature_regime),
-                    cost=item_in.cost,
-                    comment=item_in.comment,
-                    article=item_in.article,
-                    name=item_in.name or (f"Накладная {item_in.document_number}" if item_in.document_number else f"Рейс {idx}"),
-                    unit=item_in.unit,
-                    quantity=item_in.quantity or item_in.pallets,
-                    price=item_in.price or item_in.cost,
-                    total=item_in.total or item_in.cost,
-                    raw_row={},
-                )
+            new_oi = OrderItem(
+                order_id=order.id,
+                line_no=idx,
+                customer_inn=item_in.customer_inn,
+                row_num_raw=item_in.row_num_raw or str(idx),
+                document_number=item_in.document_number,
+                transport_type=item_in.transport_type,
+                origin_raw_address=item_in.origin_raw_address,
+                origin_normalized_address=item_in.origin_normalized_address,
+                origin_confidence=1.0 if item_in.origin_normalized_address else None,
+                origin_source="manual" if item_in.origin_normalized_address else None,
+                origin_fias_id=item_in.origin_fias_id,
+                origin_postal_code=item_in.origin_postal_code,
+                origin_fias_details=item_in.origin_fias_details or {},
+                origin_bsp_address=orig_bsp_row,
+                departure_date=item_in.departure_date,
+                consignee=item_in.consignee,
+                raw_address=item_in.raw_address,
+                normalized_address=item_in.normalized_address,
+                address_confidence=1.0 if item_in.normalized_address else None,
+                dest_source="manual" if item_in.normalized_address else None,
+                fias_id=item_in.fias_id,
+                dest_postal_code=item_in.dest_postal_code,
+                dest_fias_details=item_in.dest_fias_details or {},
+                bsp_address=dest_bsp_row,
+                arrival_date=item_in.arrival_date,
+                pallets=item_in.pallets,
+                weight_kg=item_in.weight_kg,
+                volume_m3=item_in.volume_m3,
+                temperature_regime=normalize_temperature_regime(item_in.temperature_regime),
+                cost=item_in.cost,
+                comment=item_in.comment,
+                article=item_in.article,
+                name=item_in.name or (f"Накладная {item_in.document_number}" if item_in.document_number else f"Рейс {idx}"),
+                unit=item_in.unit,
+                quantity=item_in.quantity or item_in.pallets,
+                price=item_in.price or item_in.cost,
+                total=item_in.total or item_in.cost,
+                raw_row={},
             )
+            db.add(new_oi)
+            reviewed_items.append(new_oi)
+    else:
+        reviewed_items = list(order.items)
 
     if patch.approve_for_1c:
         order.status = "ready_for_1c"
         order.onec_status = "pending"
         order.onec_error = None
         order.sync_seq = await next_sync_seq(db)
+
+    if patch.is_duplicate is not None:
+        order.is_duplicate = patch.is_duplicate
+        if not patch.is_duplicate:
+            order.duplicate_of_order_id = None
+        for ri in reviewed_items:
+            ri.is_duplicate = patch.is_duplicate
+            if not patch.is_duplicate:
+                ri.duplicate_of_order_id = None
+    else:
+        await apply_duplicate_check(db, order, reviewed_items)
 
     await db.commit()
     await db.refresh(order)

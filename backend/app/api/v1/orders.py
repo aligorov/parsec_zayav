@@ -73,6 +73,8 @@ def _order_to_summary(order: Order, items_count: int) -> OrderSummaryOut:
         sync_seq=order.sync_seq,
         attachment_id=order.attachment_id,
         status=order.status,
+        is_duplicate=bool(order.is_duplicate),
+        duplicate_of_order_id=order.duplicate_of_order_id,
         onec_status=order.onec_status,
         onec_guid=order.onec_guid,
         onec_number=order.onec_number,
@@ -163,6 +165,8 @@ def _item_to_out_dict(it: OrderItem) -> dict:
         "quantity": float(it.quantity) if it.quantity is not None else None,
         "price": float(it.price) if it.price is not None else None,
         "total": float(it.total) if it.total is not None else None,
+        "is_duplicate": bool(it.is_duplicate),
+        "duplicate_of_order_id": it.duplicate_of_order_id,
     }
 
 
@@ -184,8 +188,12 @@ async def orders_stats(db: AsyncSession = Depends(get_db)) -> dict:
             .limit(20)
         )
     ).scalars().all()
+    duplicates_count = (
+        await db.execute(select(func.count(Order.id)).where(Order.is_duplicate.is_(True)))
+    ).scalar_one()
     return {
         "orders_by_status": {s: c for s, c in order_rows},
+        "duplicates_count": int(duplicates_count or 0),
         "jobs_by_status": {s: c for s, c in job_rows},
         "quarantine": [
             {
@@ -480,13 +488,18 @@ async def list_orders(
     status_filter: str | None = Query(
         default=None,
         alias="status",
-        description="Статус заявки (`needs_review`, `ready_for_1c`, `synced_to_1c`, `error_1c`)",
+        description="Статус заявки (`needs_review`, `ready_for_1c`, `synced_to_1c`, `error_1c`, `rejected`, `duplicate`)",
         openapi_examples={
             "none": {"summary": "Все статусы", "value": ""},
             "needs_review": {"summary": "На проверке", "value": "needs_review"},
             "ready_for_1c": {"summary": "Готовы для 1С", "value": "ready_for_1c"},
             "synced_to_1c": {"summary": "Выгружены в 1С", "value": "synced_to_1c"},
+            "duplicate": {"summary": "Только дубли", "value": "duplicate"},
         },
+    ),
+    is_duplicate: bool | None = Query(
+        default=None,
+        description="Фильтр по признаку дубля (`true` — только дубли, `false` — без дублей)",
     ),
     filters: OrderFilterParams = Depends(_filter_params),
     limit: int = Query(default=50, ge=1, le=200),
@@ -494,8 +507,12 @@ async def list_orders(
     db: AsyncSession = Depends(get_db),
 ) -> list[OrderSummaryOut]:
     stmt = select(Order).options(selectinload(Order.items)).order_by(Order.created_at.desc())
-    if status_filter:
+    if status_filter == "duplicate":
+        stmt = stmt.where(Order.is_duplicate.is_(True))
+    elif status_filter:
         stmt = stmt.where(Order.status == status_filter)
+    if is_duplicate is not None:
+        stmt = stmt.where(Order.is_duplicate.is_(is_duplicate))
     rows = await query_orders_with_filters(db, stmt, filters, offset=offset, limit=limit)
     return [_order_to_summary(o, len(filter_order_items(o, filters))) for o in rows]
 
@@ -641,6 +658,32 @@ async def reject_order(order_id: UUID, db: AsyncSession = Depends(get_db)) -> Or
     if not order:
         raise HTTPException(status_code=404, detail="Заявка не найдена")
     order.status = "rejected"
+    await db.commit()
+    return await get_order(order_id, db)
+
+
+@router.post(
+    "/{order_id}/duplicate",
+    response_model=OrderDetailOut,
+    summary="Установить или снять признак дубля",
+    description="Позволяет вручную пометить заявку как дубль (не отдавать в 1С) или снять признак дубля.",
+)
+async def set_order_duplicate_flag(
+    order_id: UUID,
+    is_duplicate: bool = Query(default=True, description="`true` — пометить как дубль, `false` — снять метку дубля"),
+    db: AsyncSession = Depends(get_db),
+) -> OrderDetailOut:
+    stmt = select(Order).options(selectinload(Order.items)).where(Order.id == order_id)
+    order = (await db.execute(stmt)).scalar_one_or_none()
+    if not order:
+        raise HTTPException(status_code=404, detail="Заявка не найдена")
+    order.is_duplicate = is_duplicate
+    if not is_duplicate:
+        order.duplicate_of_order_id = None
+    for it in order.items:
+        it.is_duplicate = is_duplicate
+        if not is_duplicate:
+            it.duplicate_of_order_id = None
     await db.commit()
     return await get_order(order_id, db)
 

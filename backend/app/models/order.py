@@ -4,7 +4,7 @@ import uuid
 from datetime import datetime
 from decimal import Decimal
 
-from sqlalchemy import BigInteger, DateTime, Float, ForeignKey, Integer, Numeric, String, Text, func
+from sqlalchemy import BigInteger, Boolean, DateTime, Float, ForeignKey, Integer, Numeric, String, Text, func, text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.types import JSON
@@ -33,6 +33,13 @@ class Order(Base):
     )
 
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="needs_review", index=True)
+    is_duplicate: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false"), index=True
+    )
+    duplicate_of_order_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("orders.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    duplicate_key: Mapped[str | None] = mapped_column(String(512), nullable=True, index=True)
     onec_status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending", index=True)
     onec_guid: Mapped[str | None] = mapped_column(String(64), nullable=True)
     onec_number: Mapped[str | None] = mapped_column(String(64), nullable=True)
@@ -82,7 +89,10 @@ class Order(Base):
     )
 
     items: Mapped[list[OrderItem]] = relationship(
-        back_populates="order", cascade="all, delete-orphan", order_by="OrderItem.line_no"
+        back_populates="order",
+        foreign_keys="[OrderItem.order_id]",
+        cascade="all, delete-orphan",
+        order_by="OrderItem.line_no",
     )
 
 
@@ -143,6 +153,13 @@ class OrderItem(Base):
     quantity: Mapped[Decimal | None] = mapped_column(Numeric(14, 4), nullable=True)
     price: Mapped[Decimal | None] = mapped_column(Numeric(14, 2), nullable=True)
     total: Mapped[Decimal | None] = mapped_column(Numeric(14, 2), nullable=True)
+    is_duplicate: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    duplicate_of_order_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("orders.id", ondelete="SET NULL"), nullable=True
+    )
+    duplicate_key: Mapped[str | None] = mapped_column(String(512), nullable=True, index=True)
     raw_row: Mapped[dict] = mapped_column(JSONType, nullable=False, default=dict)
 
-    order: Mapped[Order] = relationship(back_populates="order_items" if False else "items")
+    order: Mapped[Order] = relationship(back_populates="items", foreign_keys=[order_id])

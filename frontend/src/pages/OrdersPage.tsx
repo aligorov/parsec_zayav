@@ -10,6 +10,8 @@ const TABS = [
   { id: "ready_for_1c", label: "Готовы для 1С" },
   { id: "synced_to_1c", label: "Выгружены в 1С" },
   { id: "error_1c", label: "Ошибки 1С" },
+  { id: "duplicate", label: "Дубли" },
+  { id: "rejected", label: "Отклонены" },
 ];
 
 export const OrdersPage: React.FC = () => {
@@ -24,6 +26,7 @@ export const OrdersPage: React.FC = () => {
   const [orders, setOrders] = useState<OrderSummary[]>([]);
   const [stats, setStats] = useState<{
     orders_by_status: Record<string, number>;
+    duplicates_count?: number;
     jobs_by_status: Record<string, number>;
     quarantine: Array<{ id: string; attachment_id: string; attempts: number; last_error: string | null }>;
   } | null>(null);
@@ -38,11 +41,12 @@ export const OrdersPage: React.FC = () => {
 
   const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-  const currentFilters = () => {
+  const currentFilters = (): OrderFilterParams => {
     const trimmedQ = query.trim();
     const isUuid = UUID_RE.test(trimmedQ);
     return {
-      status: statusFilter,
+      status: statusFilter === "duplicate" ? "" : statusFilter,
+      is_duplicate: statusFilter === "duplicate" ? "true" : undefined,
       q: isUuid ? "" : query,
       order_guid: isUuid ? trimmedQ : "",
       inn: innFilter,
@@ -191,6 +195,8 @@ export const OrdersPage: React.FC = () => {
             const count =
               t.id === ""
                 ? Object.values(stats?.orders_by_status || {}).reduce((a, b) => a + b, 0)
+                : t.id === "duplicate"
+                ? stats?.duplicates_count || 0
                 : stats?.orders_by_status?.[t.id] || 0;
             return (
               <button
@@ -405,7 +411,17 @@ export const OrdersPage: React.FC = () => {
                       </div>
                     </td>
                     <td className="px-3 py-2.5">
-                      <StatusBadge status={o.status} />
+                      <div className="flex flex-wrap items-center gap-1">
+                        <StatusBadge status={o.status} />
+                        {o.is_duplicate && (
+                          <span
+                            title="Дубль по ИНН + № документа + дата отправления + грузополучатель (в 1С не передаётся)"
+                            className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium border bg-rose-500/15 text-rose-300 border-rose-500/40"
+                          >
+                            Дубль
+                          </span>
+                        )}
+                      </div>
                     </td>
                     <td className="px-3 py-2.5 max-w-60">
                       <div
@@ -465,7 +481,11 @@ export const OrdersPage: React.FC = () => {
                     </td>
                     <td className="px-3 py-2.5 text-slate-300">{o.items_count}</td>
                     <td className="px-3 py-2.5 text-[11px]">
-                      {o.onec_status === "imported" ? (
+                      {o.is_duplicate ? (
+                        <span className="text-rose-300" title="Дубликаты не передаются в 1С">
+                          Дубль (не в 1С)
+                        </span>
+                      ) : o.onec_status === "imported" ? (
                         <span className="text-emerald-400">{o.onec_number || "Принята"}</span>
                       ) : o.onec_error ? (
                         <span className="text-rose-400 truncate max-w-32 block" title={o.onec_error}>

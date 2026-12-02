@@ -104,6 +104,8 @@ def _to_onec_dto(order: Order, items_override: list[OrderItem] | None = None) ->
                 quantity=float(it.quantity) if it.quantity is not None else None,
                 price=float(it.price) if it.price is not None else None,
                 total=float(it.total) if it.total is not None else None,
+                is_duplicate=bool(it.is_duplicate),
+                duplicate_of_order_id=it.duplicate_of_order_id,
                 raw_address=it.raw_address,
                 normalized_address=it.normalized_address,
                 fias_id=it.fias_id,
@@ -186,6 +188,7 @@ async def fetch_orders_for_1c(
         .where(
             Order.sync_seq > after_seq,
             Order.status.in_(allowed_statuses),
+            Order.is_duplicate.is_(False),
             Order.onec_status != "imported",
         )
         .order_by(Order.sync_seq.asc())
@@ -201,7 +204,13 @@ async def fetch_orders_for_1c(
     has_more = len(rows) > limit
     page_rows = rows[:limit]
     active_filters = filters or OrderFilterParams()
-    dtos = [_to_onec_dto(o, items_override=filter_order_items(o, active_filters)) for o in page_rows]
+    dtos = [
+        _to_onec_dto(
+            o,
+            items_override=[it for it in filter_order_items(o, active_filters) if not it.is_duplicate],
+        )
+        for o in page_rows
+    ]
     next_seq = page_rows[-1].sync_seq if page_rows else after_seq
     return OneCOrdersPageOut(items=dtos, next_seq=next_seq, has_more=has_more)
 

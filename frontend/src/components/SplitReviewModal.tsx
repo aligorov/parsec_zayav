@@ -254,6 +254,14 @@ export const SplitReviewModal: React.FC<Props> = ({ orderId, onClose, onSaved })
                   {order ? `Заявка ${order.order_number || order.filename || order.id.slice(0, 8)}` : "Загрузка..."}
                 </span>
                 {order && <StatusBadge status={order.status} />}
+                {order?.is_duplicate && (
+                  <span
+                    title="Дубль по ИНН + номер документа + дата отправления + грузополучатель (в 1С не передаётся)"
+                    className="text-xs px-2.5 py-0.5 rounded-full font-medium border bg-rose-500/15 text-rose-300 border-rose-500/40"
+                  >
+                    Дубль (не в 1С)
+                  </span>
+                )}
                 {order && (
                   <span className="text-xs px-2 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700">
                     seq #{order.sync_seq} · {order.detected_format}
@@ -299,6 +307,26 @@ export const SplitReviewModal: React.FC<Props> = ({ orderId, onClose, onSaved })
                 >
                   <FileText className="w-3.5 h-3.5" /> Эталон .CSV
                 </a>
+                <button
+                  onClick={async () => {
+                    setSaving(true);
+                    try {
+                      await api.setOrderDuplicate(order.id, !order.is_duplicate);
+                      await loadOrder();
+                      onSaved();
+                    } finally {
+                      setSaving(false);
+                    }
+                  }}
+                  disabled={saving}
+                  className={`px-2.5 py-1.5 text-xs rounded-lg border inline-flex items-center gap-1 cursor-pointer ${
+                    order.is_duplicate
+                      ? "bg-amber-600/20 hover:bg-amber-600/30 text-amber-200 border-amber-500/40"
+                      : "bg-slate-800 hover:bg-slate-700 text-slate-300 border-slate-700"
+                  }`}
+                >
+                  {order.is_duplicate ? "Снять дубль" : "Отметить дублем"}
+                </button>
                 <button
                   onClick={async () => {
                     setSaving(true);
@@ -640,12 +668,22 @@ export const SplitReviewModal: React.FC<Props> = ({ orderId, onClose, onSaved })
                     </thead>
                     <tbody>
                       {items.map((it, idx) => (
-                        <tr key={it.id || idx} className="border-b border-slate-800/80 hover:bg-slate-800/30">
+                        <tr
+                          key={it.id || idx}
+                          className={`border-b border-slate-800/80 hover:bg-slate-800/30 ${
+                            it.is_duplicate ? "bg-rose-950/25" : ""
+                          }`}
+                        >
                           <td
                             className="p-1 border-r border-slate-800 font-mono text-[10px] text-slate-400 whitespace-nowrap"
                             title={`GUID строки: ${it.row_guid || it.id}`}
                           >
-                            {(it.row_guid || it.id || "").slice(0, 8)}
+                            <div>{(it.row_guid || it.id || "").slice(0, 8)}</div>
+                            {it.is_duplicate && (
+                              <span className="text-[9px] px-1 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/40">
+                                дубль
+                              </span>
+                            )}
                           </td>
                           <td className="p-1 border-r border-slate-800">
                             <input

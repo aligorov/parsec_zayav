@@ -61,6 +61,8 @@ class OrderItemOut(BaseModel):
     quantity: float | None = None
     price: float | None = None
     total: float | None = None
+    is_duplicate: bool = False
+    duplicate_of_order_id: UUID | None = None
 
 
 class FlatOrderItemOut(OrderItemOut):
@@ -79,6 +81,8 @@ class OrderSummaryOut(BaseModel):
     sync_seq: int
     attachment_id: UUID
     status: str
+    is_duplicate: bool = False
+    duplicate_of_order_id: UUID | None = None
     onec_status: str
     onec_guid: str | None = None
     onec_number: str | None = None
@@ -186,6 +190,7 @@ class OrderReviewUpdate(BaseModel):
     fias_details: dict[str, Any] | None = None
     approve_for_1c: bool = True
     remember_in_cache: bool = True
+    is_duplicate: bool | None = None
     items: list[OrderItemPatch] | None = None
 
 
@@ -232,6 +237,8 @@ class OneCOrderItemDTO(BaseModel):
     quantity: float | None = None
     price: float | None = None
     total: float | None = None
+    is_duplicate: bool = False
+    duplicate_of_order_id: UUID | None = None
     raw_address: str | None = None
     normalized_address: str | None = None
     fias_id: str | None = None

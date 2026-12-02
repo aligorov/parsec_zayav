@@ -48,6 +48,7 @@ DEFAULT_SETTINGS: dict[str, dict[str, Any]] = {
         "engine": "auto",  # auto | rapidocr | tesseract
         "dpi": 200,
         "min_text_chars_per_page": 30,
+        "min_order_date": "01.12.2026",
     },
     "retention": {
         "enabled": True,
