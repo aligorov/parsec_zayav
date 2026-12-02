@@ -272,3 +272,36 @@ def test_real_grando_two_row_and_ostankino_banner_and_kv_pdf(tmp_path: Path):
     assert p_kv.items[0].arrival_date == "04.12.2026"
     assert p_kv.items[0].weight_kg == Decimal("20")
     assert p_kv.items[0].temperature_regime == "-20C"
+
+
+def test_duplicate_dest_headers_disambiguated_by_sample_rows(tmp_path: Path):
+    """Две колонки 'Адрес назначения' (Грузополучатель + реальный адрес) должны разделяться автоматически."""
+    xlsx = tmp_path / "grando_dup_headers.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append([
+        "ИНН ЗАКАЗЧИКА", "Порядковый номер заявки", "Номер документа (накладной)",
+        "Вид перевозки", "Адрес отправления", "Дата отправления",
+        "Адрес назначения", "Адрес назначения",
+        "Дата прибытия", "Паллет, шт.", "Вес, кг", "Сумма по тарифу, руб. с НДС",
+    ])
+    ws.append([
+        "7840498070", "1", "10591", "Склад -Дверь",
+        "г.п. Федоровское, ул. Почтовая д. 18 А", "12.10.2026",
+        "ЛФБ ТД ООО", "119361, Москва г, ул Никулинская, д. 35, стр. 1",
+        "13.10.2026", "27", "3319.96", "80000",
+    ])
+    ws.append([
+        "7840498070", "2", "10699", "Склад -Дверь",
+        "г.п. Федоровское, ул. Почтовая д. 18 А", "19.10.2026",
+        "ТД Перекресток", "141533, МО., г.Солнечногорск, д. Литвиново",
+        "20.10.2026", "6", "850", "85000",
+    ])
+    wb.save(str(xlsx))
+
+    payload = build_order_payload(parse_document_file(xlsx, "grando_dup.xlsx"))
+    assert len(payload.items) == 2
+    assert payload.items[0].consignee == "ЛФБ ТД ООО"
+    assert payload.items[0].raw_address == "119361, Москва г, ул Никулинская, д. 35, стр. 1"
+    assert payload.items[1].consignee == "ТД Перекресток"
+    assert payload.items[1].raw_address == "141533, МО., г.Солнечногорск, д. Литвиново"

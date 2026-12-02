@@ -200,6 +200,36 @@ async def orders_stats(db: AsyncSession = Depends(get_db)) -> dict:
     }
 
 
+@router.post(
+    "/reparse-all",
+    summary="Перепарсить все существующие заявки",
+    description="Повторно применяет парсер таблиц и нормализатор адресов ко всем заявкам в базе (PDF-документы ставятся в очередь OCR-воркера).",
+)
+async def reparse_all_orders(db: AsyncSession = Depends(get_db)) -> dict:
+    all_orders = (await db.execute(select(Order).order_by(Order.created_at.asc()))).scalars().all()
+    reparsed = 0
+    queued_pdf = 0
+    failed: list[str] = []
+    for o in all_orders:
+        att = await db.get(Attachment, o.attachment_id)
+        if att and att.detected_format == "pdf":
+            job = ProcessingJob(attachment_id=att.id, status="pending")
+            db.add(job)
+            queued_pdf += 1
+        else:
+            try:
+                await process_attachment_to_order(db, o.attachment_id, existing_order_id=o.id)
+                reparsed += 1
+            except Exception as exc:
+                failed.append(f"{o.id}: {exc}")
+    if queued_pdf > 0:
+        await db.commit()
+        if db.bind and db.bind.dialect.name == "postgresql":
+            await db.execute(text("SELECT pg_notify('jobs_available', 'reparse_all')"))
+            await db.commit()
+    return {"total_orders": len(all_orders), "reparsed": reparsed, "queued_pdf": queued_pdf, "failed": failed}
+
+
 def _filter_params(
     q: str | None = Query(
         default=None,

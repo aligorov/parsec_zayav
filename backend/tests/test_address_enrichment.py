@@ -230,3 +230,59 @@ def test_standard_address_element_abbreviations_and_preprocessing():
         fias_details={"house_fias_id": "12345678-1234-1234-1234-123456789012"},
     )
     assert stan_issues == []
+
+
+async def test_address_cleanup_org_guard_and_moscow_ranking(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+):
+    from app.services.address.enricher import is_non_address_org_only
+    from app.services.address.fias_public_client import _score_house_hint
+    from app.services.address.preprocessor import preprocess_address
+
+    # 1. Убираем дубли префиксов и вн.тер.г. перед НП (сохраняя смысл в БСП-полях)
+    assert (
+        abbreviate_1c_address("г. Санкт-Петербург, вн.тер.г. п. Шушары, ш. Московское, д. 145 стр. 1")
+        == "г. Санкт-Петербург, п. Шушары, ш. Московское, д. 145 стр. 1"
+    )
+    assert (
+        abbreviate_1c_address("Московская обл., г.о. Долгопрудный, г. Долгопрудный, пр-д Промышленный, д. 14")
+        == "Московская обл., г. Долгопрудный, пр-д Промышленный, д. 14"
+    )
+    assert (
+        abbreviate_1c_address("Калининградская обл., г.о. г. Калининград, г. Калининград, ул. Пример, д. 1")
+        == "Калининградская обл., г. Калининград, ул. Пример, д. 1"
+    )
+    assert (
+        abbreviate_1c_address("Ленинградская обл., м.р-н Тосненский, г.п. Фёдоровское, гп. Фёдоровское, ул. Почтовая, зд. 18А")
+        == "Ленинградская обл., м.р-н Тосненский, г.п. Фёдоровское, ул. Почтовая, зд. 18А"
+    )
+    assert (
+        abbreviate_1c_address("г. Москва, ул. Рябиновая, д. 45, д. 45, стр. 5")
+        == "г. Москва, ул. Рябиновая, д. 45, стр. 5"
+    )
+
+    # 2. Запрос к ФИАС не должен терять первые буквы ("Складская", "городской") и сохраняет маркер "ЯЛ"
+    abk = enrich_address_text("Московская обл., г.о. Мытищи, д. Аббакумово, ул. Складская, стр. 20")
+    assert not any("кладская" in q and "Складская" not in q for q in abk.fias_search_queries)
+    ryab = enrich_address_text("ЯЛ Мск Москва ул. Рябиновая, д. 45 стр. 5")
+    assert ryab.extracted_landmark == "ЯЛ"
+    assert "Москва Москва" not in ryab.enriched_text
+
+    # 3. Очаково-Матвеевское на ул. Рябиновая обязано побеждать над Новой Москвой ("д. Романцево")
+    exp_ryab = preprocess_address("г. Москва, ул. Рябиновая, д. 45 стр. 5")
+    sc_main = _score_house_hint("г. Москва, вн.тер.г. муниципальный округ Очаково-Матвеевское, ул. Рябиновая, д. 45 стр. 5", exp_ryab)
+    sc_rom = _score_house_hint("г. Москва, вн.тер.г. м.о. Краснопахорский, д. Романцево, ул. Рябиновая, д. 45", exp_ryab)
+    assert sc_main > sc_rom
+
+    # 4. Юрлица/аббревиатуры без адреса не ломаются Наташей и не уходят в ФИАС
+    assert "Сидоров" in preprocess_address("ООО Сидоров").cleaned_full
+    for bad in ("ЛФБ ТД ООО", "ТД Перекресток", "ООО Сигнал", "ИВЛ"):
+        assert is_non_address_org_only(bad) is True
+    assert is_non_address_org_only("119361, Москва г, ул Никулинская, д. 35, стр. 1") is False
+
+    mock_fias = AsyncMock(return_value=None)
+    monkeypatch.setattr("app.services.address.engine.resolve_via_fias_public", mock_fias)
+    org_res = await resolve_address(db_session, "ЛФБ ТД ООО")
+    assert org_res.source == "unverified"
+    assert org_res.confidence <= 0.1
+    mock_fias.assert_not_awaited()

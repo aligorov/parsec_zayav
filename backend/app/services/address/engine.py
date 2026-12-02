@@ -12,7 +12,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.address import AddressCache
 from app.services.address.bsp_builder import build_bsp_address
 from app.services.address.dadata_client import clean_address, suggest_addresses
-from app.services.address.enricher import enrich_address_text, validate_address_completeness
+from app.services.address.enricher import (
+    abbreviate_1c_address,
+    enrich_address_text,
+    is_non_address_org_only,
+    validate_address_completeness,
+)
 from app.services.address.fias_public_client import resolve_via_fias_public
 from app.services.address.local_gar import lookup_local_gar
 from app.services.address.preprocessor import PreprocessedAddress, preprocess_address
@@ -338,12 +343,35 @@ async def resolve_address(
             issues=issues,
         )
 
+    # 0. Если в поле передано только название юрлица/бренда без адреса ("ЛФБ ТД ООО", "ТД Перекресток", "ИВЛ") — не ищем случайные места в ФИАС
+    if is_non_address_org_only(raw_address, enriched.enriched_text or pre.cleaned_full):
+        clean_org = pre.cleaned_full or raw_address.strip()
+        bsp = build_bsp_address(normalized_address=clean_org)
+        return AddressResolution(
+            raw_address=raw_address,
+            cleaned_address=clean_org,
+            normalized_address=clean_org,
+            confidence=0.05,
+            source="unverified",
+            needs_review=True,
+            fias_id=None,
+            gar_object_id=None,
+            postal_code=None,
+            oktmo=None,
+            okato=None,
+            fias_details={"validation_issues": ["Указано название организации без адреса"]},
+            bsp_address=bsp,
+            extracted_comment=merged_comment,
+            issues=["Указано название организации без адреса"],
+        )
+
     # 1 & 2. Cache lookup (try both enriched key and raw key so either hits)
     cached, cache_conf, cache_source = await _find_cache_match(db, pre, trgm_threshold)
     if not cached and pre_raw.canonical_key != pre.canonical_key:
         cached, cache_conf, cache_source = await _find_cache_match(db, pre_raw, trgm_threshold)
 
     if cached:
+        cached_norm = abbreviate_1c_address(cached.normalized_address) or cached.normalized_address
         fias_details = {
             "postal_code": cached.postal_code,
             "region_fias_id": cached.region_fias_id,
@@ -358,7 +386,7 @@ async def resolve_address(
             "okato": cached.okato,
         }
         bsp = cached.bsp_json or build_bsp_address(
-            normalized_address=cached.normalized_address,
+            normalized_address=cached_norm,
             postal_code=cached.postal_code,
             oktmo=cached.oktmo,
             okato=cached.okato,
@@ -368,8 +396,11 @@ async def resolve_address(
             building=pre.building,
             flat=pre.flat,
         )
+        if bsp.get("value"):
+            bsp = dict(bsp)
+            bsp["value"] = abbreviate_1c_address(bsp["value"]) or cached_norm
         return _build_resolution(
-            normalized_address=cached.normalized_address,
+            normalized_address=cached_norm,
             confidence=cache_conf,
             source=cache_source,
             is_verified=bool(cached.is_verified),

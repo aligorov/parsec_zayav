@@ -8,7 +8,11 @@ from typing import Any
 
 import httpx
 
-from app.services.address.enricher import abbreviate_1c_address, canonical_1c_mun_type
+from app.services.address.enricher import (
+    abbreviate_1c_address,
+    canonical_1c_mun_type,
+    is_non_address_org_only,
+)
 from app.services.address.preprocessor import PreprocessedAddress, preprocess_address
 
 logger = logging.getLogger(__name__)
@@ -245,20 +249,23 @@ def _extract_key_street_tokens(expected: PreprocessedAddress) -> list[str]:
     """Возвращает ключевые значимые слова адреса (улица, НП) после региона/района для защиты от ложных совпадений."""
     parts = [p.strip().lower() for p in re.split(r"[,;]+", expected.cleaned_full or expected.raw) if p.strip()]
     tokens: list[str] = []
+    short_tokens: list[str] = []
+    skip_extra = {"ооо", "оао", "зао", "пао", "ао", "тд", "тк", "гк", "ип"}
     for part in parts:
         # Пропускаем индекс, субъект РФ, муниципальный район и чисто домовые части
         if re.fullmatch(r"\d{6}", part):
             continue
         if re.search(r"\b(?:область|обл\.?|край|республика|респ\.?|район|р-н|округ|поселение)\b", part):
             continue
-        words = []
         for w in re.findall(r"[а-яёa-z\-]+", part):
             w_norm = w.replace("ё", "е").strip("-")
-            if w_norm in _GENERIC_ADDR_TOKENS or len(w_norm) < 4:
+            if w_norm in _GENERIC_ADDR_TOKENS or w_norm in skip_extra:
                 continue
-            words.append(w_norm)
-        tokens.extend(words)
-    return list(dict.fromkeys(tokens))
+            if len(w_norm) >= 4:
+                tokens.append(w_norm)
+            elif len(w_norm) >= 3:
+                short_tokens.append(w_norm)
+    return list(dict.fromkeys(tokens or short_tokens))
 
 
 def _hint_target_segment(hint_low: str) -> str:
@@ -291,20 +298,21 @@ def _score_house_hint(hint_name: str, expected: PreprocessedAddress) -> float:
 
     # Обязательно проверяем, что улица / целевой НП из запроса совпадают ИМЕННО с улицей/НП подсказки (а не с названием района/с.п.)
     key_tokens = _extract_key_street_tokens(expected)
-    if key_tokens:
-        anchor = key_tokens[-1]
-        anchor_stem = anchor[:5] if len(anchor) >= 6 else anchor
-        if anchor_stem not in target_seg:
-            return -2.0
-        matched_cnt = 0
-        for tok in key_tokens:
-            stem = tok[:5] if len(tok) >= 6 else tok
-            if stem in non_district_low or (tok == key_tokens[0] and stem in hint_low):
-                matched_cnt += 1
-        if len(key_tokens) >= 2 and matched_cnt < len(key_tokens):
-            score -= 0.75 * (len(key_tokens) - matched_cnt)
-        else:
-            score += 0.20 * (matched_cnt / len(key_tokens))
+    if not key_tokens:
+        return -1.0
+    anchor = key_tokens[-1]
+    anchor_stem = anchor[:5] if len(anchor) >= 6 else anchor
+    if anchor_stem not in target_seg:
+        return -2.0
+    matched_cnt = 0
+    for tok in key_tokens:
+        stem = tok[:5] if len(tok) >= 6 else tok
+        if stem in non_district_low or (tok == key_tokens[0] and stem in hint_low):
+            matched_cnt += 1
+    if len(key_tokens) >= 2 and matched_cnt < len(key_tokens):
+        score -= 0.75 * (len(key_tokens) - matched_cnt)
+    else:
+        score += 0.20 * (matched_cnt / len(key_tokens))
 
     if expected.house_num:
         if hint_pre.house_num == expected.house_num:
@@ -342,15 +350,27 @@ def _score_house_hint(hint_name: str, expected: PreprocessedAddress) -> float:
         elif hint_pre.corpus or hint_pre.building:
             score -= 0.35
 
-    # Предпочитаем прямой адрес (если во входе нет "д. Мешково" / "вн.тер.г.")
+    # Предпочитаем прямой адрес (если во входе нет "д. Мешково" / "д. Романцево" / "д. Крёкшино")
     if expected.street_norm:
         exp_words = {w for w in expected.street_norm.split() if len(w) > 3}
         hint_words = set(hint_pre.street_norm.split())
         if exp_words:
             overlap = len(exp_words & hint_words) / max(len(exp_words), 1)
             score += 0.2 * overlap
-        extra_villages = len([w for w in ("мешково", "власово", "крекшино", "романцево") if w in hint_pre.street_norm and w not in expected.street_norm])
-        score -= 0.2 * extra_villages
+        extra_villages = len(
+            [
+                w
+                for w in ("мешково", "власово", "крекшино", "романцево", "толстопальцево", "марушкино")
+                if w in hint_pre.street_norm and w not in expected.street_norm
+            ]
+        )
+        score -= 0.85 * extra_villages
+        # Если в Москве/СПб во входе не указана деревня/посёлок ("д. ..."), но подсказка из Новой Москвы/пригорода — штрафуем
+        if re.search(r"\bг\.?\s*(?:москва|санкт-петербург)\b", exp_low) and not re.search(
+            r"(?:^|,\s*)(?:д|п|пос|с)\.\s*[а-яё]", exp_low
+        ):
+            if re.search(r",\s*(?:д|п|пос|с)\.\s*[а-яё]", hint_low) and "шушары" not in hint_low:
+                score -= 0.45
 
     return score
 
@@ -413,7 +433,7 @@ async def resolve_via_fias_public(
     queries: list[str],
 ) -> dict[str, Any] | None:
     """Многоступенчатый поиск и верификация адреса в официальном ФИАС/ГАР ФНС (бесплатно)."""
-    if not queries:
+    if not queries or is_non_address_org_only(expected_pre.raw, expected_pre.cleaned_full):
         return None
 
     async with httpx.AsyncClient(timeout=8.0) as client:
@@ -558,11 +578,19 @@ async def resolve_via_fias_public(
         street_full = full_street_obj.get("full_name") or ""
         composed_full = street_full
         if expected_pre.house_num:
-            composed_full = f"{street_full}, д. {expected_pre.house_num}"
-            if expected_pre.corpus:
-                composed_full += f", к. {expected_pre.corpus}"
-            if expected_pre.building:
-                composed_full += f", стр. {expected_pre.building}"
+            has_same_house = bool(
+                re.search(
+                    rf"(?:^|,\s*)(?:д\.|дом|зд\.|влд\.)\s*{re.escape(expected_pre.house_num)}(?=\s*(?:,|стр\.|к\.|$))",
+                    street_full,
+                    re.IGNORECASE,
+                )
+            )
+            if not details.get("house_fias_id") and not has_same_house:
+                composed_full += f", д. {expected_pre.house_num}"
+        if expected_pre.corpus and not details.get("corpus") and not re.search(rf"\b(?:к|корп)\.?\s*{re.escape(expected_pre.corpus)}\b", composed_full, re.I):
+            composed_full += f", к. {expected_pre.corpus}"
+        if expected_pre.building and not details.get("building") and not re.search(rf"\b(?:стр|соор|с)\.?\s*{re.escape(expected_pre.building)}\b", composed_full, re.I):
+            composed_full += f", стр. {expected_pre.building}"
         return {
             "normalized_address": abbreviate_1c_address(composed_full),
             "fias_id": details.get("fias_id"),
@@ -571,7 +599,7 @@ async def resolve_via_fias_public(
             "oktmo": details.get("oktmo"),
             "okato": details.get("okato"),
             "fias_details": details,
-            "confidence": 0.78 if expected_pre.house_num else 0.88,
+            "confidence": 0.78 if (expected_pre.house_num or expected_pre.building) else 0.88,
             "raw": full_street_obj,
-            "house_confirmed": not bool(expected_pre.house_num),
+            "house_confirmed": not bool(expected_pre.house_num or expected_pre.building),
         }

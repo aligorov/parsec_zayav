@@ -149,13 +149,33 @@ NON_PERSON_MARKERS = (
 )
 
 
+_PERSON_STOP_PREFIX_RE = re.compile(
+    r"(?:ооо|оао|зао|пао|ао|тд|тк|гк|ип|нпо|ул\.?|пр-?кт|пр-?д|пер\.?|пл\.?|б-р|ш\.?|г\.?|д\.?|с\.?|х\.?|пос\.?|пгт|ст-ца|тер\.?|«|\")\s*$",
+    re.IGNORECASE,
+)
+
+
 def _strip_person_names(text: str) -> tuple[str, list[str]]:
     """Удаляет ФИО из адресной строки (защита ПДн по 152-ФЗ перед внешними API)."""
+    if not text:
+        return "", []
+    # Не вырезаем слова из строк юрлиц ("ООО Сигнал", "ТД Перекресток", "х. Ивлев")
+    if re.search(r"\b(?:ооо|оао|зао|пао|ао|тд|тк|ип)\b", text, re.IGNORECASE) and not re.search(
+        r"(?:контакт|тел\.?|водитель|менеджер|получатель)", text, re.IGNORECASE
+    ):
+        return text, []
+
     extractor = _get_names_extractor()
-    if extractor is None or not text:
-        found = FIO_FALLBACK_RE.findall(text or "")
-        cleaned = FIO_FALLBACK_RE.sub(" ", text or "")
-        return cleaned, found
+    if extractor is None:
+        found: list[str] = []
+        cleaned = text
+        for m in reversed(list(FIO_FALLBACK_RE.finditer(text))):
+            prefix = text[max(0, m.start() - 18) : m.start()]
+            if _PERSON_STOP_PREFIX_RE.search(prefix):
+                continue
+            found.append(m.group(0))
+            cleaned = cleaned[: m.start()] + " " + cleaned[m.end() :]
+        return cleaned, list(reversed(found))
     found_names: list[str] = []
     spans: list[tuple[int, int]] = []
     try:
@@ -171,8 +191,8 @@ def _strip_person_names(text: str) -> tuple[str, list[str]]:
             # Исключаем топонимы/прилагательные среднего и мн. рода (Шушары, Московское, Грандо)
             if any(p.lower().endswith(("ое", "ее", "ые", "ие", "ово", "ево", "ино", "о")) for p in parts):
                 continue
-            prefix = text[max(0, match.start - 14) : match.start].lower()
-            if any(m in prefix for m in ("ул", "пр", "пер", "пл", "б-р", "ш.", "г ", "г.", "д.", "пос", "пгт")):
+            prefix = text[max(0, match.start - 18) : match.start]
+            if _PERSON_STOP_PREFIX_RE.search(prefix):
                 continue
             spans.append((match.start, match.stop))
             found_names.append(snippet)

@@ -142,9 +142,9 @@ INVERTED_TYPE_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Объекты/ориентиры в строке адреса ("Хладокомбинат №14", "РЦ Северный", "Склад А-1")
+# Объекты/ориентиры в строке адреса ("Хладокомбинат №14", "РЦ Северный", "Склад А-1", "ЯЛ")
 FACILITY_MARKER_RE = re.compile(
-    r"(?:^|[,;\s]+)((?:хладокомбинат|логистический\s+центр|распределительный\s+центр|терминал|база|склад|рц|лк|тк)\s*(?:№\s*[0-9А-Яа-я\-]+|«[^»]+»|\"[^\"]+\"|[А-ЯЁA-Z0-9\-]{1,20})?)",
+    r"(?:^|[,;\s]+)((?:яндекс[\s\-]+лавка|я\.?\s*л\.?(?=\s|,|;|$)|(?:хладокомбинат|логистический\s+центр|распределительный\s+центр|терминал|база|склад|рц|лк|тк)\s*(?:№\s*[0-9А-Яа-я\-]+|«[^»]+»|\"[^\"]+\"|[А-ЯЁA-Z0-9\-]{1,20})?))",
     re.IGNORECASE,
 )
 
@@ -270,16 +270,16 @@ _ABBREV_1C_FULL_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bвнутригородской\s+район\b", re.IGNORECASE), "вн.р-н"),
     (re.compile(r"\bвн\.?\s*р-?н\.?", re.IGNORECASE), "вн.р-н"),
     (re.compile(r"\bгородской\s+округ\b", re.IGNORECASE), "г.о."),
-    (re.compile(r"\bг\.?\s*о\.", re.IGNORECASE), "г.о."),
+    (re.compile(r"(?:(?<=^)|(?<=[\s,]))г\.?\s*о\.", re.IGNORECASE), "г.о."),
     (re.compile(r"\bмуниципальный\s+район\b", re.IGNORECASE), "м.р-н"),
-    (re.compile(r"\bм\.?\s*р-?н\.?", re.IGNORECASE), "м.р-н"),
+    (re.compile(r"(?:(?<=^)|(?<=[\s,]))м\.?\s*р-?н\.?", re.IGNORECASE), "м.р-н"),
     (re.compile(r"\bмуниципальный\s+округ\b", re.IGNORECASE), "м.о."),
     (re.compile(r"\bмун\.?\s*окр\.?", re.IGNORECASE), "м.о."),
-    (re.compile(r"\bм\.?\s*о\.", re.IGNORECASE), "м.о."),
+    (re.compile(r"(?:(?<=^)|(?<=[\s,]))м\.?\s*о\.", re.IGNORECASE), "м.о."),
     (re.compile(r"\bгородское\s+поселение\b", re.IGNORECASE), "г.п."),
-    (re.compile(r"\bг\.?\s*п\.", re.IGNORECASE), "г.п."),
+    (re.compile(r"(?:(?<=^)|(?<=[\s,]))г\.?\s*п\.", re.IGNORECASE), "г.п."),
     (re.compile(r"\bсельское\s+поселение\b", re.IGNORECASE), "с.п."),
-    (re.compile(r"\bс\.?\s*п\.", re.IGNORECASE), "с.п."),
+    (re.compile(r"(?:(?<=^)|(?<=[\s,]))с\.?\s*п\.", re.IGNORECASE), "с.п."),
     (re.compile(r"\bмежселенная\s+территория\b", re.IGNORECASE), "меж.тер."),
     (re.compile(r"\bмеж\.?\s*тер\.?", re.IGNORECASE), "меж.тер."),
     # Населённые пункты (составные выражения идут раньше одиночных слов)
@@ -323,17 +323,82 @@ _ABBREV_1C_FULL_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
 
 
 def abbreviate_1c_address(text: str) -> str:
-    """Приводит адресную строку к компактным сокращениям 1С БСП (г.о., м.р-н, вн.тер.г., м.о., г.п., с.п., ул., д. и т.д.)."""
+    """Приводит адресную строку к компактным сокращениям 1С БСП и убирает избыточные дубли префиксов."""
     s = (text or "").strip()
     if not s:
         return ""
     for pat, repl in _ABBREV_1C_FULL_RULES:
         s = pat.sub(repl, s)
+    # Убираем технический префикс вн.тер.г. непосредственно перед посёлком/городом/деревней ("вн.тер.г. п. Шушары" -> "п. Шушары")
+    s = re.sub(
+        r"\bвн\.?\s*тер\.?\s*(?:г\.?)?\s+(?=(?:г|п|пос|д|с|х)\.|пгт\b|дп\b|нп\b|ст-ца\b)",
+        "",
+        s,
+        flags=re.IGNORECASE,
+    )
+    # Убираем дубли вида "г.о. Долгопрудный, г. Долгопрудный" и "г.о. г. Калининград, г. Калининград"
+    s = re.sub(
+        r"\b(?:г\.о\.|м\.о\.)\s+(?:г\.\s+)?([А-ЯЁA-Z][А-ЯЁа-яёA-Za-z0-9\- ]{1,40}?)\s*,\s*((?:г\.|пгт|п\.)\s*\1)\b",
+        r"\2",
+        s,
+        flags=re.IGNORECASE,
+    )
+    # Убираем дубль вида "г.п. Фёдоровское, гп. Фёдоровское" -> "г.п. Фёдоровское"
+    s = re.sub(
+        r"\b(г\.п\.|с\.п\.)\s+([А-ЯЁA-Z][А-ЯЁа-яёA-Za-z0-9\- ]{1,40}?)\s*,\s*(?:г\.?п\.?|с\.?п\.?|п\.|с\.|д\.|пгт)?\s*\2\b",
+        r"\1 \2",
+        s,
+        flags=re.IGNORECASE,
+    )
+    # Убираем повтор одного и того же города ("г. Москва, г. Москва" / "г. Москва Москва")
+    s = re.sub(
+        r"\b(г\.\s*([А-ЯЁA-Z][А-ЯЁа-яё\-]{2,}))(?:\s*,\s*|\s+)(?:г\.\s*)?\2\b",
+        r"\1",
+        s,
+        flags=re.IGNORECASE,
+    )
+    # Убираем повтор одного и того же номера дома ("д. 45, д. 45" -> "д. 45")
+    s = re.sub(
+        r"\b(д\.\s*[0-9]+[А-ЯЁа-яёA-Za-z0-9/\-]*)\s*,?\s*\1\b",
+        r"\1",
+        s,
+        flags=re.IGNORECASE,
+    )
     # Убираем случайное задвоение точки и нормализуем пробелы
     s = re.sub(r"\.{2,}", ".", s)
     s = re.sub(r"\s+", " ", s)
     s = re.sub(r"\s*,\s*", ", ", s).strip(" ,;")
     return s
+
+
+_LEGAL_ENTITY_RE = re.compile(
+    r"(?<![а-яё])(?:ооо|оао|зао|пао|ао|тд|тк|гк|ип|кфх|нпо|fmcg|llc|ltd)(?![а-яё])",
+    re.IGNORECASE,
+)
+_KNOWN_BRAND_NON_ADDR_RE = re.compile(
+    r"^(?:тд\s+)?(?:перекресток|магнит|светофор|пятерочка|лента|дикси|ашан|макрон|вкусвилл|ивл)(?:\s+[а-яёa-z0-9\"«».\-]+){0,2}$",
+    re.IGNORECASE,
+)
+_STRICT_ADDR_MARKER_RE = re.compile(
+    r"(?:\b[1-6]\d{5}\b|\b(?:ул\.?|улица|пр-?кт|просп\.?|пр-?д|проезд|пер\.?|переулок|ш\.?|шоссе|б-р|бульвар|наб\.?|площадь|пл\.|мкр\.?|кв-л|линия|обл\.?|область|край|респ\.?|р-н|район|г\.|город|пгт|дп|нп|ст-ца|хутор|село|деревня|пос\.?|пос[её]лок|д\.\s*\d|дом\s*№?\s*\d|стр\.|к\.\s*\d|влд\.|соор\.)\b)",
+    re.IGNORECASE,
+)
+
+
+def is_non_address_org_only(raw_text: str | None, cleaned_text: str = "") -> bool:
+    """Отсекает названия юрлиц/брендов без адресных признаков (например: 'ЛФБ ТД ООО', 'ТД Перекресток', 'ИВЛ')."""
+    txt = (cleaned_text or raw_text or "").strip()
+    if not txt:
+        return True
+    if _STRICT_ADDR_MARKER_RE.search(txt) or CITY_INDICATOR_RE.search(txt) or REGION_INDICATOR_RE.search(txt):
+        return False
+    if _LEGAL_ENTITY_RE.search(txt) or _KNOWN_BRAND_NON_ADDR_RE.match(txt):
+        return True
+    # Короткая аббревиатура без цифр и запятых (<= 4 символов, например "ИВЛ")
+    compact = re.sub(r"[^А-ЯЁа-яёA-Za-z0-9]", "", txt)
+    if len(compact) <= 4 and not any(ch.isdigit() for ch in compact):
+        return True
+    return False
 
 
 def canonical_1c_mun_type(short_or_full: str | None) -> tuple[str, str]:
@@ -414,8 +479,9 @@ def _normalize_spacing_and_abbrev(text: str) -> str:
     ]
     for pat, repl in replacements:
         s = re.sub(pat, repl, s, flags=re.IGNORECASE if pat.startswith("\\b") else 0)
-    # Восстанавливаем двойные "г. г." после замен
+    # Восстанавливаем двойные "г. г." и дубль города подряд ("г. Москва Москва" -> "г. Москва")
     s = re.sub(r"\bг\.\s*г\.\s*", "г. ", s, flags=re.IGNORECASE)
+    s = re.sub(r"\b(г\.\s*([А-ЯЁA-Z][А-ЯЁа-яё\-]{2,}))(?:\s*,\s*|\s+)(?:г\.\s*)?\2\b", r"\1", s, flags=re.IGNORECASE)
     # Нормализуем регистр "почтовая улица" -> "ул. Почтовая"
     s = re.sub(r",\s*([А-ЯЁа-яё\-]+)\s+улица(?=\s*(?:,|$))", r", ул. \1", s, flags=re.IGNORECASE)
 
@@ -530,7 +596,7 @@ def _build_fias_queries(cleaned: str) -> list[str]:
         flags=re.IGNORECASE,
     )
     bare_city_street = re.sub(
-        r"\b(?:г|ул|пр-кт|просп|пр-д|ш|пер|б-р|наб|пл|мкр|кв-л|линия|п|пгт|г\.п|с\.п|дп|нп|ст-ца|х|с|д)\.?\s*",
+        r"\b(?:(?:г|ул|просп|ш|пер|наб|пл|мкр|п|г\.п|с\.п|х|с|д)\.|(?:пр-кт|пр-д|б-р|кв-л|линия|пгт|дп|нп|ст-ца)(?=\s|$))\s*",
         "",
         bare_city_street,
         flags=re.IGNORECASE,
@@ -570,7 +636,7 @@ def enrich_address_text(
                 "почтов" in low or "тоснен" in low or "ленинград" in low
             ):
                 working = re.sub(
-                    r"(?:д\.|пгт|п\.)?\s*Ф[её]доровское",
+                    r"(?:\bгородск(?:ое|ого)\s+поселени[ея]\s+|\bг\.?\s*п\.\s*|\b(?:гп|пгт|д|п)\.?\s*)?Ф[её]доровское",
                     "г.п. Фёдоровское",
                     working,
                     count=1,
@@ -677,7 +743,13 @@ def validate_address_completeness(
     if not has_region:
         issues.append("Не указан регион / субъект РФ")
 
-    if not (house_num or details.get("house")):
+    has_house_or_building = bool(
+        house_num
+        or details.get("house")
+        or details.get("building")
+        or re.search(r"\b(?:стр|соор|влд|зд)\.?\s*\d+", text_val, re.IGNORECASE)
+    )
+    if not has_house_or_building:
         issues.append("Не распознан номер дома")
 
     if not (postal_code or details.get("postal_code")):

@@ -326,7 +326,47 @@ def normalize_date_str(val: str | None) -> str | None:
     return s[:64]
 
 
-def infer_column_map(headers: list[str], saved_map: dict[str, Any] | None = None) -> dict[str, int]:
+_ADDR_LIKE_CELL_RE = re.compile(
+    r"(?:\b[1-6]\d{5}\b|\b(?:ул\.?|улица|пр-?кт|просп\.?|проезд|пр-?д|ш\.?|шоссе|пер\.?|бульвар|б-р|наб\.?|пл\.?|мкр\.?|д\.|дом|стр\.?|к\.|корп\.?|вл\.?|влд\.?|обл\.?|область|край|респ\.?|г\.?\s*[А-ЯЁ]|пос\.?|пгт|деревня|дер\.?|село|ст-ца|хутор)\b)",
+    re.IGNORECASE,
+)
+_ORG_LIKE_CELL_RE = re.compile(
+    r"(?:\b(?:ооо|оао|зао|пао|ао|тд|тк|гк|ип|чп|кфх)\b|перекрест|светофор|магнит|пятерочк|лента|дикси|ашан|вкусвилл|яндекс)",
+    re.IGNORECASE,
+)
+
+
+def _column_sample_bonus(role: str, col_idx: int, sample_rows: list[list[str]] | None) -> int:
+    if not sample_rows:
+        return 0
+    vals = [r[col_idx].strip() for r in sample_rows if col_idx < len(r) and r[col_idx] and r[col_idx].strip()]
+    if not vals:
+        return 0
+    total = len(vals)
+    addr_hits = sum(1 for v in vals if _ADDR_LIKE_CELL_RE.search(v))
+    org_hits = sum(1 for v in vals if _ORG_LIKE_CELL_RE.search(v) and not _ADDR_LIKE_CELL_RE.search(v))
+    if role in ("dest_address", "origin_address"):
+        bonus = 0
+        if addr_hits * 2 >= total:
+            bonus += 40
+        elif addr_hits > 0:
+            bonus += 15
+        if org_hits * 2 >= total and addr_hits == 0:
+            bonus -= 45
+        return bonus
+    if role == "consignee":
+        if org_hits > 0 and addr_hits == 0:
+            return 30
+        if addr_hits * 2 >= total:
+            return -30
+    return 0
+
+
+def infer_column_map(
+    headers: list[str],
+    saved_map: dict[str, Any] | None = None,
+    sample_rows: list[list[str]] | None = None,
+) -> dict[str, int]:
     result: dict[str, int] = {}
     if saved_map:
         for role, idx in saved_map.items():
@@ -334,12 +374,19 @@ def infer_column_map(headers: list[str], saved_map: dict[str, Any] | None = None
                 result[role] = idx
 
     used_indices = set(result.values())
-    # Exact / high-priority match pass before partial substring matches
-    for role, keywords in COLUMN_SYNONYMS.items():
+    # Разрешаем конфликт дублирующихся заголовков ("Адрес назначения" = Грузополучатель + реальный адрес)
+    # Проводим подбор в два прохода: адресные поля со значимым контентом имеют приоритет над строками с ООО/ТД
+    pass_order = [
+        r for r in COLUMN_SYNONYMS if r in ("origin_address", "dest_address")
+    ] + [
+        r for r in COLUMN_SYNONYMS if r not in ("origin_address", "dest_address")
+    ]
+    for role in pass_order:
         if role in result:
             continue
+        keywords = COLUMN_SYNONYMS[role]
         best_idx: int | None = None
-        best_score = 0
+        best_score = -999
         for idx, hdr in enumerate(headers):
             if idx in used_indices:
                 continue
@@ -352,12 +399,24 @@ def infer_column_map(headers: list[str], saved_map: dict[str, Any] | None = None
                     score = len(kw) * 2 + priority_bonus
                 else:
                     continue
+                score += _column_sample_bonus(role, idx, sample_rows)
                 if score > best_score:
                     best_score = score
                     best_idx = idx
-        if best_idx is not None:
+        if best_idx is not None and best_score > 0:
             result[role] = best_idx
             used_indices.add(best_idx)
+
+    # Если грузополучатель не найден по заголовку, но осталась неиспользованная колонка "адрес ..." с названиями ООО/ТД — назначаем её в consignee
+    if "consignee" not in result and sample_rows:
+        for idx, hdr in enumerate(headers):
+            if idx in used_indices:
+                continue
+            low = hdr.lower().strip()
+            if any(w in low for w in ("назнач", "получат", "клиент", "точка")) and _column_sample_bonus("consignee", idx, sample_rows) > 0:
+                result["consignee"] = idx
+                used_indices.add(idx)
+                break
     return result
 
 
@@ -675,7 +734,7 @@ def build_order_payload(
         )
 
     warnings.extend(sheet.warnings)
-    col_map = infer_column_map(sheet.headers, saved_column_map)
+    col_map = infer_column_map(sheet.headers, saved_column_map, sample_rows=sheet.rows[:20])
 
     all_meta_lines = list(sheet.meta_lines)
     if email_subject:
