@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import UTC, datetime
 from typing import Any
 
 import asyncpg
@@ -21,13 +22,14 @@ async def update_heartbeat(
     details: dict[str, Any] | None = None,
 ) -> None:
     payload = details or {}
+    now = datetime.now(UTC)
     if db.bind and db.bind.dialect.name == "postgresql":
         stmt = (
             pg_insert(WorkerHeartbeat)
-            .values(worker_name=worker_name, status=status, details=payload)
+            .values(worker_name=worker_name, status=status, details=payload, last_seen_at=now)
             .on_conflict_do_update(
                 index_elements=[WorkerHeartbeat.worker_name],
-                set_={"status": status, "details": payload},
+                set_={"status": status, "details": payload, "last_seen_at": now},
             )
         )
         await db.execute(stmt)
@@ -37,8 +39,9 @@ async def update_heartbeat(
         if hb:
             hb.status = status
             hb.details = payload
+            hb.last_seen_at = now
         else:
-            db.add(WorkerHeartbeat(worker_name=worker_name, status=status, details=payload))
+            db.add(WorkerHeartbeat(worker_name=worker_name, status=status, details=payload, last_seen_at=now))
         await db.commit()
 
 

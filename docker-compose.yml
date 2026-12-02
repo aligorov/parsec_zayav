@@ -63,6 +63,7 @@ services:
     secrets:
       - db_password
       - imap_password
+      - ui_secret_key
     volumes:
       - ./config.yaml:/app/config.yaml:ro
       - app_storage:/var/lib/gk_zayavka/storage
@@ -86,6 +87,7 @@ services:
       - db_password
       - dadata_api_key
       - dadata_secret_key
+      - ui_secret_key
     volumes:
       - ./config.yaml:/app/config.yaml:ro
       - app_storage:/var/lib/gk_zayavka/storage
