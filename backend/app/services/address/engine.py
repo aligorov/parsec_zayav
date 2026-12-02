@@ -242,11 +242,27 @@ def _merge_comments(*parts: str | None) -> str | None:
     return "; ".join(items) or None
 
 
+def _is_clean_dadata_house(item: dict[str, Any], pre: PreprocessedAddress) -> bool:
+    details = item.get("fias_details") or {}
+    cand_house = str(details.get("house") or "").strip().lower()
+    if "вл" in cand_house:
+        return False
+    if details.get("flat") and not pre.flat:
+        return False
+    if not pre.house_num:
+        return True
+    return bool(cand_house and cand_house == pre.house_num.lower())
+
+
 def _score_dadata_candidate(item: dict[str, Any], pre: PreprocessedAddress) -> float:
     details = item.get("fias_details") or {}
     score = 0.0
     cand_house = str(details.get("house") or "").strip().lower()
     exp_house = (pre.house_num or "").strip().lower()
+    if "вл" in cand_house:
+        score -= 80.0
+    if details.get("flat") and not pre.flat:
+        score -= 60.0
     if exp_house:
         if cand_house == exp_house:
             score += 100.0
@@ -463,8 +479,9 @@ async def resolve_address(
         )
 
     # Кэш от DaData / ручной проверки отдаём сразу; более ранний кэш (fias_public/local_gar)
-    # держим как fallback и обновляем через DaData, если приоритет DaData активен.
-    if cached and (
+    # или некорректные старые разборы вида "д. 10вл" держим как fallback и обновляем через DaData.
+    cached_has_vl_bug = bool(cached and cached.normalized_address and "вл" in cached.normalized_address.lower() and "кв." in cached.normalized_address.lower())
+    if cached and not cached_has_vl_bug and (
         cached.source in ("manual", "dadata_clean", "dadata_suggest")
         or not (prefer_dadata and dadata_auto_active)
     ):
@@ -522,21 +539,34 @@ async def resolve_address(
 
         # Режим suggest_hybrid или автоматический fallback с /clean на /suggest (если нет Secret-ключа или /clean не сработал)
         suggestions = await suggest_addresses(db, query_for_dadata, count=5, daily_limit=daily_limit)
-        if not suggestions and enriched.fias_search_queries:
-            alt_q = enriched.fias_search_queries[0]
-            if alt_q and alt_q != query_for_dadata:
-                suggestions = await suggest_addresses(db, alt_q, count=5, daily_limit=daily_limit)
+        best_so_far = max(suggestions, key=lambda item: _score_dadata_candidate(item, pre)) if suggestions else None
+
+        if (not suggestions or (best_so_far and not _is_clean_dadata_house(best_so_far, pre))) and enriched.fias_search_queries:
+            tried_queries = {query_for_dadata}
+            extra_attempts = 0
+            for alt_q in enriched.fias_search_queries:
+                if not alt_q or alt_q in tried_queries:
+                    continue
+                if pre.house_num and pre.house_num.lower() not in alt_q.lower():
+                    continue
+                tried_queries.add(alt_q)
+                more = await suggest_addresses(db, alt_q, count=5, daily_limit=daily_limit)
+                extra_attempts += 1
+                if more:
+                    suggestions.extend(more)
+                    best_so_far = max(suggestions, key=lambda item: _score_dadata_candidate(item, pre))
+                    if _is_clean_dadata_house(best_so_far, pre):
+                        break
+                if extra_attempts >= 3:
+                    break
+
         if not suggestions:
             return None
 
         top = max(suggestions, key=lambda item: _score_dadata_candidate(item, pre))
         details = top["fias_details"]
-        has_house_match = bool(
-            details.get("house_fias_id")
-            or (
-                details.get("house")
-                and (not pre.house_num or str(details.get("house")).strip().lower() == pre.house_num.lower())
-            )
+        has_house_match = _is_clean_dadata_house(top, pre) and bool(
+            details.get("house_fias_id") or details.get("house")
         )
         if pre.house_num and not has_house_match:
             conf = 0.55

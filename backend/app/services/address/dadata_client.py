@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import re
 from datetime import date
@@ -37,6 +38,11 @@ class DaDataRateLimiter:
 
 
 _limiter = DaDataRateLimiter(15)
+_CLEAN_DISABLED_PAIR_HASHES: set[str] = set()
+
+
+def _clean_pair_hash(api_key: str, secret_key: str) -> str:
+    return hashlib.sha256(f"{api_key}:{secret_key}".encode("utf-8")).hexdigest()
 
 
 async def get_today_usage(db: AsyncSession) -> dict[str, int]:
@@ -157,11 +163,13 @@ def format_dadata_1c_address(data: dict[str, Any], raw_value: str = "") -> str:
 
         area_name = str(data.get("area") or "").strip()
         area_type_low = str(data.get("area_type") or "").strip().lower()
+        area_type_canon = canonical_1c_element_type(area_type_low)
         city_name = str(data.get("city") or "").strip()
         if (
             area_name
             and area_type_low not in _MUNICIPAL_AREA_TYPES
-            and canonical_1c_element_type(area_type_low) not in _MUNICIPAL_AREA_TYPES
+            and area_type_canon not in _MUNICIPAL_AREA_TYPES
+            and not (area_type_canon == "г." and city_name)
             and area_name.lower() != reg_name.lower()
             and (not city_name or area_name.lower() != city_name.lower())
         ):
@@ -329,6 +337,9 @@ async def clean_address(
     api_key, secret_key = await resolve_dadata_keys(db)
     if not api_key or not secret_key or not query.strip():
         return None
+    pair_hash = _clean_pair_hash(api_key, secret_key)
+    if pair_hash in _CLEAN_DISABLED_PAIR_HASHES:
+        return None
 
     trimmed = query.strip()[:300]
     if not await _reserve_quota(db, "clean", daily_limit):
@@ -346,6 +357,8 @@ async def clean_address(
         async with httpx.AsyncClient(timeout=8.0) as client:
             resp = await client.post(DADATA_CLEAN_URL, json=[trimmed], headers=headers)
             if resp.status_code != 200:
+                if resp.status_code == 403:
+                    _CLEAN_DISABLED_PAIR_HASHES.add(pair_hash)
                 logger.warning("DaData clean returned %s: %s", resp.status_code, resp.text[:200])
                 return None
             arr = resp.json()
@@ -428,8 +441,14 @@ async def probe_dadata_connection(
                 if c_resp.status_code == 200:
                     arr = c_resp.json() or []
                     clean_ok = True
+                    _CLEAN_DISABLED_PAIR_HASHES.discard(_clean_pair_hash(api_key, secret_key))
                     if arr:
                         sample_clean = format_dadata_1c_address(arr[0], str(arr[0].get("result") or ""))
+                elif c_resp.status_code == 403 and suggest_ok:
+                    _CLEAN_DISABLED_PAIR_HASHES.add(_clean_pair_hash(api_key, secret_key))
+                    errors.append(
+                        "/clean отключён на тарифе (HTTP 403), но бесплатный /suggest работает — воркер автоматически использует /suggest."
+                    )
                 else:
                     errors.append(f"/clean: HTTP {c_resp.status_code} ({c_resp.text[:140]})")
     except Exception as exc:

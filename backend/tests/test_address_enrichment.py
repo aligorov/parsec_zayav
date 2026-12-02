@@ -368,6 +368,37 @@ def test_format_dadata_1c_administrative_dotted_addresses():
         == "Московская обл., г. Звенигород, Проектируемый пр-д, д. 10 влд. 15"
     )
 
+    assert (
+        format_dadata_1c_address(
+            {
+                "region": "Московская",
+                "region_type": "обл",
+                "region_with_type": "Московская обл",
+                "area": "Одинцово",
+                "area_type": "г",
+                "area_with_type": "г Одинцово",
+                "city": "Звенигород",
+                "city_type": "г",
+                "city_with_type": "г Звенигород",
+                "street": "Проектируемый",
+                "street_type": "пр-д",
+                "street_with_type": "Проектируемый пр-д",
+                "house": "10",
+                "house_type": "д",
+            }
+        )
+        == "Московская обл., г. Звенигород, Проектируемый пр-д, д. 10"
+    )
+
+    # Поселение Икша / Ногинский р-н с/п Буньковское и "вл.15" попадают в запасные запросы DaData
+    zven_enr = enrich_address_text("143180, Московская обл. г. Звенигород, Проектируемый проезд дом 10 вл.15")
+    assert any("вл. 15" in q for q in zven_enr.fias_search_queries)
+    assert any(q.endswith("д. 10") for q in zven_enr.fias_search_queries)
+    nog_enr = enrich_address_text(
+        '142450, МО, Ногинский р-н, с/п Буньковское, пос. Затишье, тер. "Технопарк Успенский", дом. 6, строение 8'
+    )
+    assert any("Технопарк Успенский" in q and "Буньковское" not in q and "Ногинский" not in q for q in nog_enr.fias_search_queries)
+
 
 async def test_dadata_priority_upgrade_and_fias_fallback(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
