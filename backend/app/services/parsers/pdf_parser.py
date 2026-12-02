@@ -158,6 +158,119 @@ def _render_pdf_page_image(pdf_path: Path, page_index: int, dpi: int = 200) -> I
         doc.close()
 
 
+def _words_overlap_area(
+    w: dict[str, Any], cell_bbox: tuple[float, float, float, float], pad: float = 0.0
+) -> float:
+    x0, top, x1, bot = cell_bbox
+    ix0 = max(float(w["x0"]), x0 - pad)
+    ix1 = min(float(w["x1"]), x1 + pad)
+    itop = max(float(w["top"]), top - pad)
+    ibot = min(float(w["bottom"]), bot + pad)
+    if ix1 <= ix0 or ibot <= itop:
+        return 0.0
+    return (ix1 - ix0) * (ibot - itop)
+
+
+def _extract_tables_preserving_clipped_words(page: Any) -> list[list[list[str]]]:
+    """Извлекает таблицы из pdfplumber, не теряя верхние/нижние строки ячеек при касании линий сетки."""
+    try:
+        found = page.find_tables(
+            table_settings={
+                "snap_tolerance": 5,
+                "join_tolerance": 5,
+                "intersection_tolerance": 5,
+            }
+        )
+    except Exception:
+        found = []
+
+    if not found:
+        try:
+            found = page.find_tables(
+                table_settings={
+                    "vertical_strategy": "text",
+                    "horizontal_strategy": "text",
+                    "snap_tolerance": 5,
+                }
+            )
+        except Exception:
+            found = []
+
+    if not found:
+        return page.extract_tables() or []
+
+    words = page.extract_words(x_tolerance=2, y_tolerance=3, keep_blank_chars=False) or []
+    result_tables: list[list[list[str]]] = []
+
+    for tbl in found:
+        rows_obj = getattr(tbl, "rows", None)
+        if not rows_obj:
+            extracted = tbl.extract()
+            if extracted:
+                result_tables.append([[c or "" for c in r] for r in extracted])
+            continue
+
+        # Собираем все уникальные ячейки таблицы с их bbox
+        cell_boxes: dict[tuple[int, int], tuple[float, float, float, float]] = {}
+        max_cols = max((len(r.cells) for r in rows_obj), default=0)
+        for r_idx, row in enumerate(rows_obj):
+            for c_idx, bbox in enumerate(row.cells):
+                if bbox is not None:
+                    cell_boxes[(r_idx, c_idx)] = (
+                        float(bbox[0]),
+                        float(bbox[1]),
+                        float(bbox[2]),
+                        float(bbox[3]),
+                    )
+
+        if not cell_boxes or not words:
+            extracted = tbl.extract()
+            if extracted:
+                result_tables.append([[c or "" for c in r] for r in extracted])
+            continue
+
+        tx0, ttop, tx1, tbot = tbl.bbox
+        cell_words: dict[tuple[int, int], list[dict[str, Any]]] = {k: [] for k in cell_boxes}
+
+        for w in words:
+            wcx = (float(w["x0"]) + float(w["x1"])) / 2.0
+            wcy = (float(w["top"]) + float(w["bottom"])) / 2.0
+            if not (tx0 - 2.0 <= wcx <= tx1 + 2.0 and ttop - 1.0 <= wcy <= tbot + 1.0):
+                continue
+
+            best_key: tuple[int, int] | None = None
+            best_score = 0.0
+            for key, bbox in cell_boxes.items():
+                area = _words_overlap_area(w, bbox, pad=0.0)
+                if area <= 0.0:
+                    area = _words_overlap_area(w, bbox, pad=4.0) * 0.25
+                if area > best_score:
+                    best_score = area
+                    best_key = key
+
+            if best_key is not None:
+                cell_words[best_key].append(w)
+
+        grid: list[list[str]] = []
+        for r_idx in range(len(rows_obj)):
+            row_vals: list[str] = []
+            for c_idx in range(max_cols):
+                key = (r_idx, c_idx)
+                wlist = cell_words.get(key)
+                if not wlist:
+                    row_vals.append("")
+                    continue
+                wlist.sort(key=lambda w: (round(float(w["top"]) / 5.0), float(w["x0"])))
+                row_vals.append(" ".join(str(w["text"]).strip() for w in wlist if str(w["text"]).strip()))
+            if any(row_vals):
+                grid.append(row_vals)
+
+        if grid:
+            result_tables.append(grid)
+
+    return result_tables or (page.extract_tables() or [])
+
+
 def parse_pdf(
     file_path: Path,
     ocr_engine: str = "auto",
@@ -177,14 +290,7 @@ def parse_pdf(
                 all_text_parts.append(text)
                 page_lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
 
-                raw_tables = page.extract_tables() or []
-                if not raw_tables:
-                    raw_tables = (
-                        page.extract_tables(
-                            table_settings={"vertical_strategy": "text", "horizontal_strategy": "text"}
-                        )
-                        or []
-                    )
+                raw_tables = _extract_tables_preserving_clipped_words(page)
 
                 if raw_tables:
                     for t_idx, raw_tbl in enumerate(raw_tables):

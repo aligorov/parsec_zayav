@@ -351,3 +351,140 @@ def test_temperature_regime_normalization_boundaries_and_export():
 
     assert sanitize_spreadsheet_cell("+2 +4") == "+2 +4"
     assert sanitize_spreadsheet_cell("-18") == "-18"
+
+
+def test_scn_pdf_belmilk_recovery_and_excel_alt_loading_headers(tmp_path: Path):
+    from app.services.address.enricher import enrich_address_text
+    from app.services.parsers.types import ParsedDocument, ParsedSheet
+
+    # 1. Имитация точной структуры SCN_заявка 2.pdf:
+    # обрезанные края в таблице, склейка "Архангельскул.Павла", реквизиты внизу и окно выгрузки
+    scn_doc = ParsedDocument(
+        detected_format="pdf",
+        sheets=[
+            ParsedSheet(
+                sheet_name="PDF_p1_t1",
+                headers=["Поле", "Значение"],
+                rows=[
+                    ["Место погрузки:", "ул.Складская стр. 20"],
+                    ["Место выгрузки:", "Усова д.45"],
+                    ["Конт. тел.:", "Старший смены +7 999 004-93-45"],
+                    ["Конт. тел.:", "Кладовщик 8(921)241-27-11"],
+                    ["Дата погрузки", "03.12.2026 с 06:00 до 10:00"],
+                    ["Дата выгрузки", "08.12.2026 окно в 09:00 до 16:00"],
+                    ["Наименование:", "Продукты питания"],
+                    ["Тара", "90 кор."],
+                    ["Вес кг", "500 кг"],
+                    ["Количество паллет", "1 пал"],
+                    ["Режим t С", "-16"],
+                    ["ИНН: 5032289031", "КПП: 471601001"],
+                ],
+                raw_grid=[
+                    ["ДОГОВОР ЗАЯВКА НА ТРАНСПОРТНО-ЭКСПЕДИЦИОННЫЕ УСЛУГИ № 03/12/2026", "", "", ""],
+                    ["ЗАКАЗЧИК: OOO «БЕЛМИЛК» ИСПОЛНИТЕЛЬ: ООО «Грандо Логистик»", "", "", ""],
+                    [". г.Мытищи,д.Аббакумово, ул.Складская Место", "", "", ""],
+                    ["Место погрузки: стр.20 выгрузки: Архангельскул.Павла Усова д.45", "", "", ""],
+                    ["Погрузка силами:", "5", "Выгрузка силами:", ""],
+                    ["Реквизиты сторон: ООО «Грандо Логистик»", "", "", ""],
+                    ["Почтовый адрес: 187021, Ленинградская обл, Тосненский р-н", "", "", ""],
+                    ["Адрес: 187021, Ленинградская обл, Тосненский р-н", "", "", ""],
+                ],
+                meta_lines=[
+                    "ДОГОВОР ЗАЯВКА НА ТРАНСПОРТНО-ЭКСПЕДИЦИОННЫЕ УСЛУГИ № 03/12/2026",
+                    "ЗАКАЗЧИК: OOO «БЕЛМИЛК» ИСПОЛНИТЕЛЬ: ООО «Грандо Логистик»",
+                    ". г.Мытищи,д.Аббакумово, ул.Складская Место",
+                    "Место погрузки: стр.20 выгрузки: Архангельскул.Павла Усова д.45",
+                    "Наименование: Продукты питания",
+                    "Режим t С -16",
+                    "ИНН: 5032289031",
+                    "Реквизиты сторон:",
+                    "Адрес: 187021, Ленинградская обл,",
+                ],
+                source_kind="pdf_text",
+            )
+        ],
+    )
+    scn_payload = build_order_payload(scn_doc)
+    assert scn_payload.order_number == "03/12/2026"
+    assert scn_payload.counterparty_inn == "5032289031"
+    assert scn_payload.counterparty_name == "ООО «БЕЛМИЛК»"
+    assert len(scn_payload.items) == 1
+    it = scn_payload.items[0]
+    assert "Мытищи" in (it.origin_raw_address or "")
+    assert "Складская" in (it.origin_raw_address or "")
+    assert "20" in (it.origin_raw_address or "")
+    assert "Архангельск" in (it.raw_address or "")
+    assert "Усова" in (it.raw_address or "")
+    assert "187021" not in (it.raw_address or "")
+    assert it.departure_date == "03.12.2026"
+    assert it.arrival_date == "08.12.2026"
+    assert it.comment and "Погрузка: 03.12.2026 с 06:00 до 10:00" in it.comment
+    assert it.comment and "Выгрузка: 08.12.2026 окно в 09:00 до 16:00" in it.comment
+    assert it.temperature_regime == "-18"
+
+    enr_arkh = enrich_address_text(it.raw_address)
+    assert "Архангельская область" in enr_arkh.enriched_text
+    assert "ул. Павла Усова" in enr_arkh.enriched_text
+
+    # 2. Однострочный и многострочный Excel-шаблон с формулировками 'Место погрузки'/'Место выгрузки'/'Дата и время...' и 'силами'
+    xlsx_alt = tmp_path / "alt_excel_headers.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append([
+        "ИНН клиента",
+        "Место погрузки",
+        "Дата и время погрузки",
+        "Погрузка силами",
+        "Место выгрузки",
+        "Дата и время выгрузки",
+        "Выгрузка силами",
+        "Вес, кг",
+        "Паллеты",
+        "Темп. режим",
+    ])
+    ws.append([
+        "5032289031",
+        "г. Мытищи, д. Аббакумово, ул. Складская, стр. 20",
+        "03.12.2026 с 06:00 до 10:00",
+        "Водитель",
+        "г. Архангельск, ул. Павла Усова, д. 45",
+        "08.12.2026 окно в 09:00 до 16:00",
+        "Грузчики клиента",
+        "500",
+        "1",
+        "-16",
+    ])
+    wb.save(str(xlsx_alt))
+
+    alt_payload = build_order_payload(parse_document_file(xlsx_alt, "alt_excel_headers.xlsx"))
+    assert len(alt_payload.items) == 1
+    row_alt = alt_payload.items[0]
+    assert row_alt.origin_raw_address == "г. Мытищи, д. Аббакумово, ул. Складская, стр. 20"
+    assert row_alt.raw_address == "г. Архангельск, ул. Павла Усова, д. 45"
+    assert row_alt.departure_date == "03.12.2026"
+    assert row_alt.arrival_date == "08.12.2026"
+    assert row_alt.temperature_regime == "-18"
+    assert row_alt.comment and "Погрузка: 03.12.2026 с 06:00 до 10:00" in row_alt.comment
+    assert row_alt.comment and "Выгрузка: 08.12.2026 окно в 09:00 до 16:00" in row_alt.comment
+
+    # 3. Короткие альтернативные заголовки Excel: "Погрузка" / "Выгрузка" как адреса + "Дата погрузки" / "Дата выгрузки"
+    xlsx_short = tmp_path / "short_excel_headers.xlsx"
+    wb_s = openpyxl.Workbook()
+    ws_s = wb_s.active
+    ws_s.append(["ИНН", "Погрузка", "Дата погрузки", "Выгрузка", "Дата выгрузки", "Температура"])
+    ws_s.append([
+        "5032289031",
+        "г. Мытищи, д. Аббакумово, ул. Складская, стр. 20",
+        "03.12.2026",
+        "г. Архангельск, ул. Павла Усова, д. 45",
+        "08.12.2026",
+        "+2 +6",
+    ])
+    wb_s.save(str(xlsx_short))
+    p_short = build_order_payload(parse_document_file(xlsx_short, "short_excel_headers.xlsx"))
+    assert len(p_short.items) == 1
+    assert p_short.items[0].origin_raw_address == "г. Мытищи, д. Аббакумово, ул. Складская, стр. 20"
+    assert p_short.items[0].raw_address == "г. Архангельск, ул. Павла Усова, д. 45"
+    assert p_short.items[0].departure_date == "03.12.2026"
+    assert p_short.items[0].arrival_date == "08.12.2026"
+    assert p_short.items[0].temperature_regime == "+2 +4"

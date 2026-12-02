@@ -109,3 +109,88 @@ def test_scanned_pdf_ocr_table_extraction(tmp_path: Path):
     assert len(payload.items) >= 2
     joined_names = " ".join(i.name for i in payload.items)
     assert "ПВС" in joined_names or "Розетка" in joined_names
+
+
+def test_pdf_dogovor_zayavka_two_line_cells_preserved(tmp_path: Path):
+    font_path = _find_cyrillic_font()
+    if not font_path:
+        pytest.skip("Cyrillic TTF font not found on host")
+
+    pdfmetrics.registerFont(TTFont("CyrFont", font_path))
+    styles = getSampleStyleSheet()
+    style = styles["Normal"]
+    style.fontName = "CyrFont"
+    style.fontSize = 9
+    style.leading = 10
+
+    pdf_path = tmp_path / "dogovor_zayavka_belmilk.pdf"
+    doc = SimpleDocTemplate(str(pdf_path), pagesize=A4)
+    elements = [
+        Paragraph("ДОГОВОР ЗАЯВКА НА ТРАНСПОРТНО-ЭКСПЕДИЦИОННЫЕ УСЛУГИ № 03/12/2026", style),
+        Paragraph("ЗАКАЗЧИК: ООО «БЕЛМИЛК» ИСПОЛНИТЕЛЬ: ООО «Грандо Логистик» ИНН 5032289031", style),
+    ]
+    tbl_data = [
+        [
+            Paragraph("Место погрузки:", style),
+            Paragraph("г.Мытищи,д.Аббакумово,<br/>ул.Складская стр. 20", style),
+            Paragraph("Место выгрузки:", style),
+            Paragraph("Архангельск,ул.Павла<br/>Усова д.45", style),
+        ],
+        [
+            Paragraph("Погрузка силами:", style),
+            Paragraph("", style),
+            Paragraph("Выгрузка силами:", style),
+            Paragraph("", style),
+        ],
+        [
+            Paragraph("Дата погрузки", style),
+            Paragraph("03.12.2026 с 06:00 до 10:00", style),
+            Paragraph("Дата выгрузки", style),
+            Paragraph("08.12.2026 окно в 09:00 до 16:00", style),
+        ],
+    ]
+    tbl1 = Table(tbl_data, colWidths=[95, 160, 95, 160])
+    tbl1.setStyle(
+        TableStyle(
+            [
+                ("FONTNAME", (0, 0), (-1, -1), "CyrFont"),
+                ("GRID", (0, 0), (-1, -1), 0.75, colors.black),
+                ("TOPPADDING", (0, 0), (-1, -1), 1),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 1),
+            ]
+        )
+    )
+    tbl2 = Table(
+        [
+            ["Наименование:", "Продукты питания"],
+            ["Вес кг", "500 кг"],
+            ["Количество паллет", "1 пал"],
+            ["Режим t C", "-16"],
+        ],
+        colWidths=[150, 360],
+    )
+    tbl2.setStyle(
+        TableStyle(
+            [
+                ("FONTNAME", (0, 0), (-1, -1), "CyrFont"),
+                ("GRID", (0, 0), (-1, -1), 0.75, colors.black),
+            ]
+        )
+    )
+    elements.extend([tbl1, tbl2])
+    doc.build(elements)
+
+    payload = build_order_payload(parse_document_file(pdf_path, "dogovor.pdf"))
+    assert payload.order_number == "03/12/2026"
+    assert payload.counterparty_name == "ООО «БЕЛМИЛК»"
+    assert len(payload.items) == 1
+    it = payload.items[0]
+    assert "Мытищи" in (it.origin_raw_address or "")
+    assert "Складская" in (it.origin_raw_address or "")
+    assert "Архангельск" in (it.raw_address or "")
+    assert "Усова" in (it.raw_address or "")
+    assert it.departure_date == "03.12.2026"
+    assert it.arrival_date == "08.12.2026"
+    assert it.temperature_regime == "-18"
+    assert it.comment and "Погрузка: 03.12.2026 с 06:00 до 10:00" in it.comment
+    assert it.comment and "Выгрузка: 08.12.2026 окно в 09:00 до 16:00" in it.comment

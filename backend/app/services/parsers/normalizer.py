@@ -87,17 +87,32 @@ COLUMN_SYNONYMS: dict[str, tuple[str, ...]] = {
         "адрес погрузки",
         "адрес отгрузки",
         "адрес загрузки",
+        "адрес склада погрузки",
         "пункт отправления",
+        "пункт погрузки",
+        "пункт отгрузки",
         "место погрузки",
-        "откуда",
+        "место отгрузки",
+        "место загрузки",
+        "место отправления",
         "склад отгрузки",
+        "склад погрузки",
+        "точка погрузки",
+        "откуда",
+        "погрузка",
     ),
     "departure_date": (
         "дата отправления",
         "дата погрузки",
+        "дата и время погрузки",
+        "дата/время погрузки",
+        "плановая дата погрузки",
         "дата отгрузки",
         "дата загрузки",
+        "дата вывоза",
+        "срок погрузки",
         "вывоз",
+        "погрузка",
     ),
     "consignee": (
         "грузополучатель",
@@ -110,12 +125,22 @@ COLUMN_SYNONYMS: dict[str, tuple[str, ...]] = {
         "адрес разгрузки",
         "адрес доставки",
         "адрес выгрузки",
+        "адрес назначения",
         "адрес получателя",
         "адрес грузополучателя",
         "адрес объекта",
         "пункт назначения",
+        "пункт выгрузки",
+        "пункт разгрузки",
+        "пункт доставки",
+        "место выгрузки",
+        "место разгрузки",
         "место доставки",
+        "место назначения",
+        "точка выгрузки",
         "куда",
+        "выгрузка",
+        "разгрузка",
         "адрес",
         "address",
     ),
@@ -124,6 +149,11 @@ COLUMN_SYNONYMS: dict[str, tuple[str, ...]] = {
         "дата доставки",
         "дата разгрузки",
         "дата выгрузки",
+        "дата и время выгрузки",
+        "дата/время выгрузки",
+        "плановая дата выгрузки",
+        "срок выгрузки",
+        "срок доставки",
         "прибытие",
         "выгрузка",
     ),
@@ -202,18 +232,18 @@ COST_LINE_RE = re.compile(
 )
 ANY_INN_RE = re.compile(r"\b(\d{10}|\d{12})\b")
 ORDER_NUM_RE = re.compile(
-    r"(?:^|[\s«\"(])(?:Заявка\s+на\s+транспортные\s+услуги(?:\s+услуги)?|Заявка|Заказ|Счет|Счёт|Накладная|ТТН)\s*(?:покупателя|на\s+(?:доставку|перевозку))?\s*(?:№|N|#)\s*([A-Za-zА-Яа-я0-9/_-]{1,32})",
+    r"(?:^|[\s«\"(])(?:Договор[\s\-]+заявка(?:\s+на\s+[^\n№]{1,70})?|Заявка(?:\s+покупателя|\s+на\s+[^\n№]{1,50})?|Заказ(?:\s+покупателя|\s+на\s+[^\n№]{1,40})?|Счет|Счёт|Накладная|ТТН)\s*(?:№|N|#)\s*([A-Za-zА-Яа-я0-9/_-]{1,32})",
     re.IGNORECASE,
 )
 DATE_RE = re.compile(
     r"\b(\d{2}[./]\d{2}[./]\d{2,4}(?:\s+\d{1,2}:\d{2})?|\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2})?)\b"
 )
 ORIGIN_HEADER_RE = re.compile(
-    r"(?:Адрес\s+(?:отправления|погрузки|отгрузки|загрузки)|Откуда)\s*[:\-–]\s*(.+)",
+    r"(?:(?:Адрес|Место|Пункт)\s+(?:отправления|погрузки|отгрузки|загрузки)|Откуда)\s*[:\-–]\s*(.+)",
     re.IGNORECASE,
 )
 DEST_HEADER_RE = re.compile(
-    r"(?:Адрес\s+(?:разгрузки|доставки|выгрузки|объекта|грузополучателя|получателя)|Куда|Объект|Адрес)\s*[:\-–]\s*(.+)",
+    r"(?:(?:Адрес|Место|Пункт)\s+(?:разгрузки|доставки|выгрузки|назначения|объекта|грузополучателя|получателя)|Куда|Объект|(?<![а-яё.)]\s)(?<![а-яё])Адрес)\s*[:\-–]\s*(.+)",
     re.IGNORECASE,
 )
 HEADER_BUYER_RE = re.compile(
@@ -354,6 +384,13 @@ def _column_sample_bonus(role: str, col_idx: int, sample_rows: list[list[str]] |
         elif non_addr_hits == total:
             bonus -= 60
         return bonus
+    if role in ("departure_date", "arrival_date"):
+        date_hits = sum(1 for v in vals if DATE_RE.search(v))
+        if date_hits > 0 and date_hits * 2 >= total:
+            return 50
+        if addr_hits > 0 and date_hits == 0:
+            return -80
+        return 0
     if role == "consignee":
         if non_addr_hits > 0 and addr_hits == 0:
             return 35
@@ -391,6 +428,14 @@ def infer_column_map(
             if idx in used_indices:
                 continue
             low = hdr.lower().strip()
+            if role in ("origin_address", "dest_address", "departure_date", "arrival_date") and any(
+                ex in low for ex in ("силами", "контакт", "телефон", "коммент", "примечан")
+            ):
+                continue
+            if role in ("origin_address", "dest_address") and any(
+                dt in low for dt in ("дата ", "дата/", "время ", "окно ")
+            ):
+                continue
             for kw_pos, kw in enumerate(keywords):
                 priority_bonus = max(0, 15 - kw_pos)
                 if kw == low:
@@ -417,7 +462,42 @@ def infer_column_map(
                 result["consignee"] = idx
                 used_indices.add(idx)
                 break
+    for idx, hdr in enumerate(headers):
+        _ = (idx, hdr)
     return result
+
+
+def _clean_company_name(raw_org: str) -> str:
+    s = re.split(
+        r"\b(?:ИНН|КПП|ОГРН|БИК|ИСПОЛНИТЕЛЬ|ПЕРЕВОЗЧИК|ПОДРЯДЧИК|ГРУЗОПОЛУЧАТЕЛЬ|АДРЕС|ТЕЛ)\b",
+        raw_org,
+        flags=re.IGNORECASE,
+    )[0]
+    # Нормализуем латинские O/0 в аббревиатуре OOO перед кириллицей и лишние кавычки
+    s = re.sub(r"^(?:[OО0]{3})\b", "ООО", s.strip(), flags=re.IGNORECASE)
+    s = re.sub(r"\s*»+", "»", s).replace("« ", "«").strip(" ,;.:")
+    return s[:500]
+
+
+def _split_date_and_window(raw_val: str | None) -> tuple[str | None, str | None]:
+    """Разделяет строку вида '08.12.2026 окно в 09:00 до 16:00' на дату ('08.12.2026') и примечание о временном окне."""
+    if not raw_val or not raw_val.strip():
+        return None, None
+    s = raw_val.strip()
+    dm = DATE_RE.search(s)
+    if not dm:
+        return normalize_date_str(s), None
+    clean_dt = normalize_date_str(dm.group(1))
+    remainder = (s[: dm.start()] + " " + s[dm.end() :]).strip(" ,;:-")
+    if remainder and len(remainder) >= 2:
+        return clean_dt, s
+    return clean_dt, None
+
+
+_REQUISITES_LINE_RE = re.compile(
+    r"(?:реквизиты|банковск|бик\s*:|к/с\b|р/с\b|огрн\b|юридическ\w+\s+адрес|почтов\w+\s+адрес|фактическ\w+\s+адрес)",
+    re.IGNORECASE,
+)
 
 
 def extract_metadata_from_lines(lines: list[str]) -> dict[str, str | None]:
@@ -432,7 +512,11 @@ def extract_metadata_from_lines(lines: list[str]) -> dict[str, str | None]:
         "temperature_regime": None,
         "delivery_comment": None,
     }
+    in_requisites_section = False
     for line in lines:
+        low_line = line.lower()
+        if _REQUISITES_LINE_RE.search(line):
+            in_requisites_section = True
         if not meta["counterparty_inn"]:
             m = INN_RE.search(line)
             if m:
@@ -447,30 +531,34 @@ def extract_metadata_from_lines(lines: list[str]) -> dict[str, str | None]:
             m = DATE_RE.search(line)
             if m:
                 meta["order_date"] = normalize_date_str(m.group(1))
-        if not meta["origin_raw_address"]:
+        if in_requisites_section:
+            continue
+        if not meta["origin_raw_address"] and "силами" not in low_line:
             m = ORIGIN_HEADER_RE.search(line)
             if m:
                 addr = m.group(1).strip(" ;.")
-                if len(addr) >= 5 and has_address_signals(addr):
+                # Если в одной строке с погрузкой попала выгрузка ("... Место выгрузки: ..."), отрезаем правую часть
+                addr = re.split(r"\b(?:место|адрес|пункт)?\s*(?:выгрузки|разгрузки|доставки)\s*:", addr, flags=re.IGNORECASE)[0].strip(" ;.")
+                if len(addr) >= 5 and has_address_signals(addr) and not re.fullmatch(r"(?:стр|д|к|зд)\.?\s*\d+", addr, re.I):
                     meta["origin_raw_address"] = addr
-        if not meta["raw_address"]:
+        if not meta["raw_address"] and "силами" not in low_line:
             m = DEST_HEADER_RE.search(line)
             if m:
                 addr = m.group(1).strip(" ;.")
-                if len(addr) >= 5 and has_address_signals(addr):
+                if len(addr) >= 5 and has_address_signals(addr) and not re.fullmatch(r"(?:стр|д|к|зд)\.?\s*\d+", addr, re.I):
                     meta["raw_address"] = addr
         if not meta["counterparty_name"]:
             m = HEADER_BUYER_RE.search(line)
             if m:
-                buyer = re.split(r"\bИНН\b", m.group(1), flags=re.IGNORECASE)[0].strip(" ,;.")
+                buyer = _clean_company_name(m.group(1))
                 if buyer:
-                    meta["counterparty_name"] = buyer[:500]
+                    meta["counterparty_name"] = buyer
         if not meta["consignee"]:
             m = HEADER_CONSIGNEE_RE.search(line)
             if m:
-                cons = re.split(r"\bИНН\b", m.group(1), flags=re.IGNORECASE)[0].strip(" ,;.")
+                cons = _clean_company_name(m.group(1))
                 if cons:
-                    meta["consignee"] = cons[:500]
+                    meta["consignee"] = cons
         if not meta["temperature_regime"]:
             m = TEMP_HEADER_RE.search(line)
             if m:
@@ -560,17 +648,32 @@ def _try_extract_key_value_order(
             if ln not in all_lines:
                 all_lines.append(ln)
         for row in sh.raw_grid:
-            row_clean = [c.strip() for c in row if c and c.strip()]
+            row_clean: list[str] = []
+            for raw_c in row:
+                c = (raw_c or "").strip()
+                if c and (not row_clean or row_clean[-1] != c):
+                    row_clean.append(c)
             if len(row_clean) >= 2:
-                # В 4-колоночных таблицах пары (col0->col1, col2->col3)
-                for i in range(0, len(row) - 1, 2):
-                    k = (row[i] or "").strip()
-                    v = (row[i + 1] or "").strip()
+                # В многоколоночных / объединённых таблицах пропускаем пустые колонки-распорки,
+                # объединяя непустые пары (ключ->значение), не склеивая два заголовка подряд ("Погрузка силами:" -> "Выгрузка силами:")
+                i = 0
+                while i < len(row_clean) - 1:
+                    k = row_clean[i]
+                    v = row_clean[i + 1]
+                    if k.endswith(":") and v.endswith(":"):
+                        i += 1
+                        continue
                     if k and v and k != v:
                         kv_pairs.append((k, v))
+                    i += 2
             for c in row_clean:
                 if c not in all_lines:
                     all_lines.append(c)
+        for row in sh.rows:
+            if len(row) == 2 and row[0].strip() and row[1].strip():
+                pair = (row[0].strip(), row[1].strip())
+                if pair not in kv_pairs:
+                    kv_pairs.append(pair)
 
     if doc.full_text:
         for ln in doc.full_text.splitlines():
@@ -586,15 +689,21 @@ def _try_extract_key_value_order(
     if not is_kv_form:
         return None
 
-    # Если при этом есть настоящая многострочная таблица с ≥3 колонками шаблона, не перехватываем
+    # Если при этом есть настоящая горизонтальная таблица с ≥4 распознанными колонками и ≥1 строкой данных,
+    # не перехватываем (актуально для 1-строчных Excel-шаблонов с колонками 'Место погрузки'/'Место выгрузки')
     for sh in doc.sheets:
-        if len(sh.rows) >= 2 and len(infer_column_map(sh.headers)) >= 4:
-            return None
+        if sh.rows and sh.headers and not any(h.strip().endswith(":") for h in sh.headers):
+            cols_hit = len(infer_column_map(sh.headers, sample_rows=sh.rows[:10]))
+            if (len(sh.rows) >= 2 and cols_hit >= 4) or (
+                sh.source_kind == "excel" and cols_hit >= 4
+            ) or (sh.source_kind != "pdf_ocr" and cols_hit >= 5):
+                return None
 
     meta = extract_metadata_from_lines(all_lines)
-    origin_addr = meta["origin_raw_address"]
-    dest_addr = meta["raw_address"]
-    dep_date = meta["order_date"]
+    kv_origin_addr: str | None = None
+    kv_dest_addr: str | None = None
+    kv_buyer: str | None = None
+    dep_date = None
     arr_date = None
     temp_regime = meta["temperature_regime"]
     weight_kg = None
@@ -616,20 +725,80 @@ def _try_extract_key_value_order(
     for raw_k, raw_v in kv_pairs:
         k = raw_k.lower().replace("bec", "вес").replace("kr", "кг").strip(" :")
         v = raw_v.strip()
-        if any(p in k for p in ("место погрузки", "адрес погрузки", "адрес отправления")):
-            if v and has_address_signals(v):
-                origin_addr = origin_addr or v
-        elif any(p in k for p in ("место выгрузки", "адрес выгрузки", "адрес разгрузки")):
-            if v and has_address_signals(v):
-                dest_addr = dest_addr or v
-        elif any(p in k for p in ("дата погрузки", "дата отправления")):
-            dm = DATE_RE.search(v)
-            dep_date = normalize_date_str(dm.group(1)) if dm else v[:64]
-            if dm and len(v) > len(dm.group(1)) + 2:
-                cargo_notes.append(f"Погрузка: {v}")
-        elif any(p in k for p in ("дата выгрузки", "дата прибытия", "дата доставки")):
-            dm = DATE_RE.search(v)
-            arr_date = normalize_date_str(dm.group(1)) if dm else v[:64]
+        if not v:
+            continue
+        if any(ex in k for ex in ("силами", "конт. тел", "телефон", "контакт")):
+            if "тел" in k or "контакт" in k:
+                cargo_notes.append(f"{raw_k.rstrip(':')} {v}")
+            continue
+        if any(
+            p in k
+            for p in (
+                "место погрузки",
+                "место загрузки",
+                "место отгрузки",
+                "место отправления",
+                "адрес погрузки",
+                "адрес отправления",
+                "адрес отгрузки",
+                "пункт погрузки",
+                "пункт отправления",
+            )
+        ):
+            if has_address_signals(v) and not kv_origin_addr:
+                kv_origin_addr = v
+        elif any(
+            p in k
+            for p in (
+                "место выгрузки",
+                "место разгрузки",
+                "место доставки",
+                "место назначения",
+                "адрес выгрузки",
+                "адрес разгрузки",
+                "адрес доставки",
+                "адрес назначения",
+                "пункт выгрузки",
+                "пункт разгрузки",
+                "пункт назначения",
+            )
+        ):
+            if has_address_signals(v) and not kv_dest_addr:
+                kv_dest_addr = v
+        elif any(
+            p in k
+            for p in (
+                "дата погрузки",
+                "дата и время погрузки",
+                "дата/время погрузки",
+                "дата отправления",
+                "дата отгрузки",
+                "дата загрузки",
+            )
+        ):
+            d_val, win_note = _split_date_and_window(v)
+            dep_date = dep_date or d_val
+            if win_note:
+                cargo_notes.append(f"Погрузка: {win_note}")
+        elif any(
+            p in k
+            for p in (
+                "дата выгрузки",
+                "дата и время выгрузки",
+                "дата/время выгрузки",
+                "дата прибытия",
+                "дата разгрузки",
+                "дата доставки",
+            )
+        ):
+            d_val, win_note = _split_date_and_window(v)
+            arr_date = arr_date or d_val
+            if win_note:
+                cargo_notes.append(f"Выгрузка: {win_note}")
+        elif k.startswith("заказчик"):
+            cleaned_b = _clean_company_name(v)
+            if cleaned_b and not kv_buyer:
+                kv_buyer = cleaned_b
         elif "вес" in k:
             weight_kg = weight_kg or parse_decimal(v)
         elif "паллет" in k:
@@ -644,8 +813,48 @@ def _try_extract_key_value_order(
             temp_regime = temp_regime or v[:64]
         elif any(p in k for p in ("стоимость", "ставка", "фрахт")):
             cost = cost or parse_decimal(v)
-        elif any(p in k for p in ("наименование", "груз", "тара", "конт. тел")):
+        elif any(p in k for p in ("наименование", "груз", "тара")):
             cargo_notes.append(f"{raw_k.rstrip(':')} {v}")
+
+    # Если при OCR обрезался город в ячейке таблицы ("ул.Складская стр. 20" / "Усова д.45"),
+    # восстанавливаем полный адрес из текстовых строк страницы, где сохранились все слова строки.
+    def _repair_truncated_addr(cur: str | None, *, is_origin: bool) -> str | None:
+        if cur:
+            low_c = cur.lower()
+            has_city = bool(re.match(r"^\s*(?:\d{6}\s*,?\s*|г\.|москов|ленингр|архангельск|санкт|мытищ|долгопрудн)", low_c))
+            if not has_city:
+                # Ищем в текстовых строках соседнюю/полную строку с тем же хвостом ("ул.Складская" или "Усова д.45")
+                tail_words = [
+                    re.sub(r"^(?:ул|пр-кт|пр-д|пер|ш|б-р|д|г)\.", "", w, flags=re.IGNORECASE).strip()
+                    for w in re.split(r"[\s,]+", cur)
+                ]
+                tail_words = [w for w in tail_words if len(w) >= 4]
+                tail_hint = tail_words[-2].lower() if len(tail_words) >= 2 else (tail_words[-1].lower() if tail_words else "")
+                for idx_l, ln in enumerate(all_lines):
+                    low_l = ln.lower()
+                    if not is_origin and "выгруз" in low_l and tail_hint and tail_hint in low_l:
+                        m_ex = re.search(r"выгрузки\s*[:\-–]\s*(.+)", ln, re.IGNORECASE)
+                        if m_ex and has_address_signals(m_ex.group(1)):
+                            cand = m_ex.group(1).strip(" .;")
+                            if len(cand) > len(cur):
+                                return cand
+                    if is_origin and tail_hint and tail_hint in low_l and any(
+                        city_kw in low_l for city_kw in ("г.", "г ", "мытищ", "москов", "ленингр", "д.")
+                    ):
+                        # Строка вида ". г.Мытищи,д.Аббакумово, ул.Складская Место" + "стр.20" из cur
+                        clean_prefix = re.sub(r"^[\s.,]+", "", ln)
+                        clean_prefix = re.split(r"\b(?:Место|Адрес|Пункт)\b", clean_prefix, flags=re.IGNORECASE)[0].strip(" ,.")
+                        if has_address_signals(clean_prefix):
+                            suffix_m = re.search(r"\b((?:д|стр|к|корп|зд|влд)\.?\s*\d+[А-Яа-яA-Za-z/-]*.*)$", cur, re.IGNORECASE)
+                            merged = f"{clean_prefix} {suffix_m.group(1)}".strip() if suffix_m and suffix_m.group(1).lower() not in clean_prefix.lower() else clean_prefix
+                            if len(merged) > len(cur):
+                                return merged
+        return cur
+
+    origin_addr = _repair_truncated_addr(kv_origin_addr or meta["origin_raw_address"], is_origin=True)
+    dest_addr = _repair_truncated_addr(kv_dest_addr or meta["raw_address"], is_origin=False)
+    dep_date = dep_date or meta["order_date"]
+    buyer_final = kv_buyer or meta["counterparty_name"]
 
     temp_regime = normalize_temperature_regime(temp_regime)
 
@@ -689,7 +898,7 @@ def _try_extract_key_value_order(
         order_number=meta["order_number"],
         order_date=dep_date,
         counterparty_inn=customer_inn,
-        counterparty_name=meta["counterparty_name"],
+        counterparty_name=buyer_final,
         origin_raw_address=origin_addr,
         raw_address=dest_addr,
         delivery_comment=comment_str,
@@ -818,7 +1027,8 @@ def build_order_payload(
         if not origin_addr and has_address_signals(meta["origin_raw_address"]):
             origin_addr = meta["origin_raw_address"]
 
-        dep_date = normalize_date_str(_get("departure_date")) or meta["order_date"]
+        dep_date, dep_win = _split_date_and_window(_get("departure_date"))
+        dep_date = dep_date or meta["order_date"]
         consignee = raw_cons_cell or meta["consignee"] or meta["counterparty_name"]
 
         # В адрес назначения подставляем ТОЛЬКО реальный адрес; организации/названия уходят в грузополучатель
@@ -830,7 +1040,9 @@ def build_order_payload(
                 if c_idx == col_map.get("origin_address"):
                     continue
                 hdr_low = sheet.headers[c_idx].lower() if c_idx < len(sheet.headers) else ""
-                if any(k in hdr_low for k in ("адрес", "назнач", "достав", "выгруз", "разгруз", "куда")):
+                if any(ex in hdr_low for ex in ("силами", "дата", "время", "тел", "контакт")):
+                    continue
+                if any(k in hdr_low for k in ("адрес", "назнач", "достав", "выгруз", "разгруз", "куда", "пункт", "место")):
                     if has_address_signals(cell_val):
                         dest_addr = cell_val.strip()
                         break
@@ -843,7 +1055,7 @@ def build_order_payload(
                 consignee = extracted_cons
                 dest_addr = clean_dest
 
-        arr_date = normalize_date_str(_get("arrival_date"))
+        arr_date, arr_win = _split_date_and_window(_get("arrival_date"))
         if weight_val is not None and (weight_in_tons or re.search(r"\bт\b|тонн", raw_weight_str.lower())):
             weight_val = weight_val * Decimal("1000")
 
@@ -858,7 +1070,12 @@ def build_order_payload(
                     if cost_val is not None:
                         break
 
-        comment_val = _get("comment") or None
+        comment_parts = [c for c in (_get("comment"),) if c]
+        if dep_win and dep_win not in (_get("comment") or ""):
+            comment_parts.append(f"Погрузка: {dep_win}")
+        if arr_win and arr_win not in (_get("comment") or ""):
+            comment_parts.append(f"Выгрузка: {arr_win}")
+        comment_val = "; ".join(comment_parts) or None
         article_val = raw_art_cell or None
         name_val = raw_name_cell
         unit_val = _get("unit") or None

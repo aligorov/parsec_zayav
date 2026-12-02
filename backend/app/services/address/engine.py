@@ -655,6 +655,10 @@ async def resolve_address(
                 if enriched.city_enriched:
                     conf = min(conf, 0.88)
                 house_ok = bool(fias_hit.get("house_confirmed", True))
+                has_city_or_region_in_input = bool(enriched.inferred_region or enriched.inferred_city or pre.postal_code)
+                if not has_city_or_region_in_input and not house_ok:
+                    # Не ставим высокую уверенность случайному региону (напр. Бурятия) при отсутствии города во входе
+                    conf = min(conf, 0.60)
                 is_verified = conf >= auto_threshold and (not require_house or house_ok)
                 extra_notes = []
                 if not house_ok and pre.house_num:
