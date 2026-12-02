@@ -33,6 +33,10 @@ def _downgrade_schema_to_openapi_30(node: Any) -> Any:
         val = out.pop("const")
         out["enum"] = [val]
 
+    if "examples" in out and isinstance(out["examples"], list) and out["examples"]:
+        vals = out.pop("examples")
+        out.setdefault("example", vals[0])
+
     if isinstance(out.get("type"), list):
         non_null = [t for t in out["type"] if t != "null"]
         has_null = len(non_null) < len(out["type"])

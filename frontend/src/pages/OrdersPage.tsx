@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { AlertTriangle, FileSpreadsheet, Filter, RefreshCw, Search, Upload, X } from "lucide-react";
+import { AlertTriangle, Check, Copy, FileSpreadsheet, Filter, RefreshCw, Search, Upload, X } from "lucide-react";
 import { OrderFilterParams, OrderSummary, api, buildOrderFilterQuery } from "../api/client";
 import { SplitReviewModal } from "../components/SplitReviewModal";
 import { StatusBadge } from "../components/StatusBadge";
@@ -31,6 +31,7 @@ export const OrdersPage: React.FC = () => {
   const [uploading, setUploading] = useState(false);
   const [selectedOrderId, setSelectedOrderId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [copiedUrl, setCopiedUrl] = useState(false);
   const fileRef = useRef<HTMLInputElement | null>(null);
 
   const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -246,6 +247,85 @@ export const OrdersPage: React.FC = () => {
             </button>
           )}
         </form>
+
+        {/* Quick filter examples & live API query */}
+        <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-[11px] text-slate-400">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span>Примеры фильтров:</span>
+            <button
+              type="button"
+              onClick={() => {
+                const sampleInn = orders.find((o) => o.counterparty_inn)?.counterparty_inn || "7718980630";
+                setInnFilter(sampleInn);
+                load({ ...currentFilters(), inn: sampleInn });
+              }}
+              className="px-2 py-0.5 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700 text-sky-300 font-mono cursor-pointer"
+            >
+              ИНН: {orders.find((o) => o.counterparty_inn)?.counterparty_inn || "7718980630"}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setDateFrom("2026-12-01");
+                setDateTo("2026-12-31");
+                load({ ...currentFilters(), departure_date_from: "2026-12-01", departure_date_to: "2026-12-31" });
+              }}
+              className="px-2 py-0.5 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700 text-sky-300 font-mono cursor-pointer"
+            >
+              Отгрузка: 01.12–31.12
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const sampleAddr = "Москва";
+                setAddrFilter(sampleAddr);
+                load({ ...currentFilters(), address: sampleAddr });
+              }}
+              className="px-2 py-0.5 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700 text-sky-300 font-mono cursor-pointer"
+            >
+              Адрес: Москва
+            </button>
+            {orders[0]?.order_guid && (
+              <button
+                type="button"
+                onClick={() => {
+                  const guid = orders[0].order_guid;
+                  setQuery(guid);
+                  load({ ...currentFilters(), q: "", order_guid: guid });
+                }}
+                className="px-2 py-0.5 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700 text-emerald-300 font-mono cursor-pointer"
+              >
+                GUID: {orders[0].order_guid.slice(0, 8)}…
+              </button>
+            )}
+          </div>
+          <div className="flex items-center gap-1.5 font-mono text-[10px] text-slate-400 max-w-full overflow-x-auto">
+            <span className="truncate max-w-md text-slate-500">
+              {`/api/v1/orders?${(() => {
+                const p = buildOrderFilterQuery(currentFilters());
+                p.set("limit", "50");
+                p.set("offset", "0");
+                return p.toString();
+              })()}`}
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                const p = buildOrderFilterQuery(currentFilters());
+                p.set("limit", "50");
+                p.set("offset", "0");
+                const fullUrl = `${window.location.origin}/api/v1/orders?${p.toString()}`;
+                navigator.clipboard?.writeText(fullUrl);
+                setCopiedUrl(true);
+                setTimeout(() => setCopiedUrl(false), 1500);
+              }}
+              className="px-2 py-0.5 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 inline-flex items-center gap-1 shrink-0 cursor-pointer"
+            >
+              {copiedUrl ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+              {copiedUrl ? "Скопировано" : "Копировать URL"}
+            </button>
+          </div>
+        </div>
       </div>
 
       {/* Table */}

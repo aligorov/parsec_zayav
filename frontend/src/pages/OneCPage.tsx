@@ -1,14 +1,84 @@
-import React from "react";
-import { ExternalLink, Server } from "lucide-react";
+import React, { useState } from "react";
+import { Check, Copy, ExternalLink, Filter, Server } from "lucide-react";
 
-const BSL_SNIPPET = `// Регламентное задание 1С:Предприятие (Pull по фильтрам + GUID + ACK)
+const FILTER_EXAMPLES = [
+  {
+    title: "Все заявки для 1С (включая «На проверке»)",
+    path: "/api/v1/1c/orders?after_seq=0&limit=50&include_needs_review=true",
+    auth: "X-API-Key / Bearer",
+    note: "Без include_needs_review=true отдаются только ready_for_1c и error_1c; каждая заявка содержит items (все строки файла) и row_guid.",
+  },
+  {
+    title: "Фильтр по ИНН заказчика",
+    path: "/api/v1/1c/orders?after_seq=0&inn=7718980630&include_needs_review=true",
+    auth: "X-API-Key / Bearer",
+    note: "Ищет ИНН как в шапке документа, так и в строках (колонка 1 эталона).",
+  },
+  {
+    title: "Фильтр по точной дате отгрузки",
+    path: "/api/v1/1c/orders?after_seq=0&departure_date=04.12.2026&include_needs_review=true",
+    auth: "X-API-Key / Bearer",
+    note: "Принимает форматы ДД.ММ.ГГГГ и YYYY-MM-DD.",
+  },
+  {
+    title: "Фильтр по диапазону дат отгрузки",
+    path: "/api/v1/1c/orders?after_seq=0&departure_date_from=01.12.2026&departure_date_to=31.12.2026&include_needs_review=true",
+    auth: "X-API-Key / Bearer",
+    note: "Отбирает заявки, у которых хотя бы одна строка попадает в интервал [from..to].",
+  },
+  {
+    title: "Фильтр по адресу (любая сторона / погрузка / выгрузка)",
+    path: "/api/v1/1c/orders?after_seq=0&origin_address=%D0%9C%D0%BE%D1%81%D0%BA%D0%B2%D0%B0&dest_address=%D0%A1%D0%B0%D0%BD%D0%BA%D1%82-%D0%9F%D0%B5%D1%82%D0%B5%D1%80%D0%B1%D1%83%D1%80%D0%B3&include_needs_review=true",
+    auth: "X-API-Key / Bearer",
+    note: "Доступны: address (погрузка или выгрузка), origin_address (погрузка), dest_address (выгрузка). В URL кириллицу кодируйте в UTF-8 (%D0...).",
+  },
+  {
+    title: "Точный запрос по GUID заявки или GUID строки",
+    path: "/api/v1/1c/orders?order_guid=550e8400-e29b-41d4-a716-446655440000&include_needs_review=true",
+    auth: "X-API-Key / Bearer",
+    note: "Аналогично поддерживается ?row_guid=<UUID> для поиска документа по конкретной строке ТЧ.",
+  },
+  {
+    title: "Список заявок с фильтрами (Web UI / Swagger / отчёты)",
+    path: "/api/v1/orders?inn=7718980630&departure_date_from=01.12.2026&limit=50&offset=0",
+    auth: "Bearer / Cookie",
+    note: "1 элемент ответа = 1 входящий документ (число строк — в items_count; строки внутри GET /api/v1/orders/{id}). Состояние очереди — GET /api/v1/orders/stats.",
+  },
+  {
+    title: "Выгрузка эталонного 15-колоночного Excel с GUID",
+    path: "/api/v1/orders/export-canonical.xlsx?inn=7718980630&include_guids=true",
+    auth: "Bearer / Cookie",
+    note: "Принимает те же фильтры (inn, departure_date*, address, status, order_guid, row_guid).",
+  },
+];
+
+export const OneCPage: React.FC = () => {
+  const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
+  const origin = typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:8080";
+  const host = typeof window !== "undefined" ? window.location.hostname : "127.0.0.1";
+  const port =
+    typeof window !== "undefined" && window.location.port
+      ? window.location.port
+      : typeof window !== "undefined" && window.location.protocol === "https:"
+      ? "443"
+      : "80";
+
+  const bslSnippet = `// Регламентное задание 1С:Предприятие (Pull по фильтрам + GUID + ACK)
 ПоследнийSeq = Константы.ГК_ПоследнийSeqЗаявки.Получить();
 
-Соединение = Новый HTTPСоединение("your-parser-host", 8080);
-// Доступны фильтры: order_guid, row_guid, inn, departure_date, departure_date_from,
-// departure_date_to, address, origin_address, dest_address, include_needs_review=true
-URL = "/api/v1/1c/orders?after_seq=" + Формат(ПоследнийSeq, "ЧГ=0") + "&limit=50";
-Запрос = Новый HTTPЗапрос(URL);
+Соединение = Новый HTTPСоединение("${host}", ${port});
+// Пример фильтрации по ИНН, периоду отгрузки и адресу (кириллицу в 1С обязательно кодируем в URL):
+ПараметрыФильтра =
+    "?after_seq=" + Формат(ПоследнийSeq, "ЧГ=0")
+    + "&limit=50"
+    + "&include_needs_review=true" // уберите, если нужны только проверенные (ready_for_1c)
+    // + "&inn=" + "7718980630"
+    // + "&departure_date_from=" + "01.12.2026"
+    // + "&departure_date_to=" + "31.12.2026"
+    // + "&address=" + КодироватьСтроку("Москва", СпособКодированияСтроки.КодировкаURL)
+    ;
+
+Запрос = Новый HTTPЗапрос("/api/v1/1c/orders" + ПараметрыФильтра);
 Запрос.Заголовки.Вставить("X-API-Key", ПолучитьКлючИзБезопасногоХранилища());
 
 Ответ = Соединение.Получить(Запрос);
@@ -51,7 +121,12 @@ URL = "/api/v1/1c/orders?after_seq=" + Формат(ПоследнийSeq, "ЧГ
     Константы.ГК_ПоследнийSeqЗаявки.Установить(Данные.next_seq);
 КонецЕсли;`;
 
-export const OneCPage: React.FC = () => {
+  const copyText = (text: string, idx: number) => {
+    navigator.clipboard?.writeText(text);
+    setCopiedIdx(idx);
+    setTimeout(() => setCopiedIdx(null), 1500);
+  };
+
   return (
     <div className="space-y-5 max-w-5xl">
       <div>
@@ -103,9 +178,52 @@ export const OneCPage: React.FC = () => {
             <strong>Забор в 1С и подтверждение ACK:</strong> 1С вызывает <code className="text-sky-300">GET /api/v1/1c/orders</code> (по курсору <code className="text-sky-300">after_seq</code>, <code className="text-sky-300">GUID</code> или фильтрам) и отправляет результат в <code className="text-sky-300">POST /api/v1/1c/orders/ack</code> → заявка получает статус <code className="text-emerald-300">Выгружена в 1С</code>.
           </li>
           <li>
-            <strong>Автоочистка по сроку давности (Retention):</strong> заявки старше заданного срока (по умолчанию <strong>14 дней</strong>) автоматически удаляются из БД и диска по мере поступления новых (кэш ФИАС и профили таблиц сохраняются).
+            <strong>Автоочистка по сроку давности (Retention):</strong> заявки старше заданного срока (по умолчанию <strong>14 дней</strong>) автоматически удаляются из БД и диска по мере поступления новых (кэш ФИАС и профили сохраняются).
           </li>
         </ol>
+      </div>
+
+      <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3 text-xs text-slate-300">
+        <div className="font-semibold text-slate-100 flex items-center gap-1.5">
+          <Filter className="w-4 h-4 text-emerald-400" /> Готовые примеры запросов с фильтрами (URL и curl)
+        </div>
+        <div className="grid grid-cols-1 gap-2">
+          {FILTER_EXAMPLES.map((ex, idx) => {
+            const fullUrl = `${origin}${ex.path}`;
+            const curlCmd =
+              ex.auth.startsWith("X-API-Key")
+                ? `curl -H "X-API-Key: <TOKEN>" "${fullUrl}"`
+                : `curl -H "Authorization: Bearer <TOKEN>" "${fullUrl}"`;
+            return (
+              <div key={ex.title} className="p-2.5 rounded-lg bg-slate-950/80 border border-slate-800 space-y-1">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-medium text-slate-100">{ex.title}</span>
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-[10px] font-mono text-slate-400">{ex.auth}</span>
+                    <button
+                      type="button"
+                      onClick={() => copyText(fullUrl, idx * 2)}
+                      className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-sky-300 text-[10px] inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      {copiedIdx === idx * 2 ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                      URL
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => copyText(curlCmd, idx * 2 + 1)}
+                      className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-emerald-300 text-[10px] inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      {copiedIdx === idx * 2 + 1 ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                      curl
+                    </button>
+                  </div>
+                </div>
+                <div className="font-mono text-[11px] text-sky-300 break-all">{fullUrl}</div>
+                <div className="text-[11px] text-slate-400">{ex.note}</div>
+              </div>
+            );
+          })}
+        </div>
       </div>
 
       <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3 text-xs text-slate-300">
@@ -175,7 +293,7 @@ export const OneCPage: React.FC = () => {
       <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-2">
         <div className="text-xs font-semibold text-slate-200">Пример кода для 1С:Предприятие (BSL)</div>
         <pre className="text-xs text-emerald-300 bg-slate-950 p-3 rounded-lg border border-slate-800 overflow-auto">
-          {BSL_SNIPPET}
+          {bslSnippet}
         </pre>
       </div>
     </div>

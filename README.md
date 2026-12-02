@@ -61,3 +61,41 @@ cd parsec_zayav
   ```bash
   python3 scripts/test_1c_sync.py --url http://127.0.0.1:8080 --key "$(cat secrets/onec_api_key)"
   ```
+
+### Примеры запросов с фильтрами (API и 1С)
+
+Заменить `http://10.10.21.8:8080` на адрес вашего сервера и `<TOKEN>` на Bearer-токен (из **«Настройки → Bearer / API-токены»**) или ключ из `secrets/onec_api_key`:
+
+```bash
+# 1. Все заявки для 1С (включая статус «На проверке» needs_review)
+curl -H "X-API-Key: <TOKEN>" \
+  "http://10.10.21.8:8080/api/v1/1c/orders?after_seq=0&limit=50&include_needs_review=true"
+
+# 2. Фильтр по ИНН заказчика
+curl -H "Authorization: Bearer <TOKEN>" \
+  "http://10.10.21.8:8080/api/v1/orders?inn=7718980630&limit=50&offset=0"
+
+# 3. Фильтр по точной дате или диапазону дат отгрузки (ДД.ММ.ГГГГ или YYYY-MM-DD)
+curl -H "X-API-Key: <TOKEN>" \
+  "http://10.10.21.8:8080/api/v1/1c/orders?departure_date_from=01.12.2026&departure_date_to=31.12.2026&include_needs_review=true"
+
+# 4. Фильтр по адресу (address — любая сторона; origin_address / dest_address — погрузка / выгрузка)
+curl -G -H "X-API-Key: <TOKEN>" \
+  --data-urlencode "origin_address=Москва" \
+  --data-urlencode "dest_address=Санкт-Петербург" \
+  --data-urlencode "include_needs_review=true" \
+  "http://10.10.21.8:8080/api/v1/1c/orders"
+
+# 5. По GUID документа (order_guid) или конкретной строки таблицы (row_guid)
+curl -H "X-API-Key: <TOKEN>" \
+  "http://10.10.21.8:8080/api/v1/1c/orders?order_guid=<UUID>&include_needs_review=true"
+
+# 6. Выгрузка эталонного Excel (.xlsx) с колонками GUID по фильтру
+curl -H "Authorization: Bearer <TOKEN>" -o canonical.xlsx \
+  "http://10.10.21.8:8080/api/v1/orders/export-canonical.xlsx?inn=7718980630&include_guids=true"
+
+# 7. Проверка очереди парсинга и ошибок/карантина (если видно меньше заявок, чем ожидалось)
+curl -H "Authorization: Bearer <TOKEN>" \
+  "http://10.10.21.8:8080/api/v1/orders/stats"
+```
+

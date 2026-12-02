@@ -125,16 +125,82 @@ async def orders_stats(db: AsyncSession = Depends(get_db)) -> dict:
 
 
 def _filter_params(
-    q: str | None = Query(default=None, description="Общий текстовый поиск (номер, контрагент, ИНН, адрес, email)"),
-    order_guid: UUID | None = Query(default=None, description="Отбор по GUID заявки (`order_guid`)"),
-    row_guid: UUID | None = Query(default=None, description="Отбор по GUID табличной строки (`row_guid`)"),
-    inn: str | None = Query(default=None, description="ИНН заказчика"),
-    departure_date: str | None = Query(default=None, description="Дата отгрузки (`ДД.ММ.ГГГГ` или `YYYY-MM-DD`)"),
-    departure_date_from: str | None = Query(default=None, description="Дата отгрузки с (`ДД.ММ.ГГГГ` или `YYYY-MM-DD`)"),
-    departure_date_to: str | None = Query(default=None, description="Дата отгрузки по (`ДД.ММ.ГГГГ` или `YYYY-MM-DD`)"),
-    address: str | None = Query(default=None, description="Адрес отправления или разгрузки"),
-    origin_address: str | None = Query(default=None, description="Адрес отправления"),
-    dest_address: str | None = Query(default=None, description="Адрес разгрузки"),
+    q: str | None = Query(
+        default=None,
+        description="Общий текстовый поиск (номер документа, контрагент, ИНН, адрес, грузополучатель, email)",
+        openapi_examples={
+            "none": {"summary": "Без фильтра", "value": ""},
+            "doc_number": {"summary": "По номеру заявки", "value": "5672"},
+            "consignee": {"summary": "По грузополучателю", "value": "Светофор"},
+        },
+    ),
+    order_guid: UUID | None = Query(
+        default=None,
+        description="Отбор по GUID заявки (`order_guid`), например `550e8400-e29b-41d4-a716-446655440000`",
+    ),
+    row_guid: UUID | None = Query(
+        default=None,
+        description="Отбор по GUID табличной строки (`row_guid`), например `550e8400-e29b-41d4-a716-446655440001`",
+    ),
+    inn: str | None = Query(
+        default=None,
+        description="ИНН заказчика (полное или частичное совпадение на уровне шапки и строк)",
+        openapi_examples={
+            "none": {"summary": "Без фильтра", "value": ""},
+            "grando": {"summary": "ИНН 7718980630", "value": "7718980630"},
+            "ostankino": {"summary": "ИНН 7701808423", "value": "7701808423"},
+        },
+    ),
+    departure_date: str | None = Query(
+        default=None,
+        description="Точная дата отгрузки (`ДД.ММ.ГГГГ` или `YYYY-MM-DD`)",
+        openapi_examples={
+            "none": {"summary": "Без фильтра", "value": ""},
+            "ru_date": {"summary": "Формат ДД.ММ.ГГГГ", "value": "04.12.2026"},
+            "iso_date": {"summary": "Формат YYYY-MM-DD", "value": "2026-12-04"},
+        },
+    ),
+    departure_date_from: str | None = Query(
+        default=None,
+        description="Дата отгрузки с (включительно, `ДД.ММ.ГГГГ` или `YYYY-MM-DD`)",
+        openapi_examples={
+            "none": {"summary": "Без фильтра", "value": ""},
+            "start": {"summary": "С 01.12.2026", "value": "01.12.2026"},
+        },
+    ),
+    departure_date_to: str | None = Query(
+        default=None,
+        description="Дата отгрузки по (включительно, `ДД.ММ.ГГГГ` или `YYYY-MM-DD`)",
+        openapi_examples={
+            "none": {"summary": "Без фильтра", "value": ""},
+            "end": {"summary": "По 31.12.2026", "value": "31.12.2026"},
+        },
+    ),
+    address: str | None = Query(
+        default=None,
+        description="Подстрока в адресе отправления или разгрузки (сыром или нормализованном)",
+        openapi_examples={
+            "none": {"summary": "Без фильтра", "value": ""},
+            "city": {"summary": "По городу (Москва)", "value": "Москва"},
+            "street": {"summary": "По улице (Почтовая)", "value": "Почтовая"},
+        },
+    ),
+    origin_address: str | None = Query(
+        default=None,
+        description="Подстрока в адресе отправления (погрузки)",
+        openapi_examples={
+            "none": {"summary": "Без фильтра", "value": ""},
+            "dolg": {"summary": "Долгопрудный", "value": "Долгопрудный"},
+        },
+    ),
+    dest_address: str | None = Query(
+        default=None,
+        description="Подстрока в адресе разгрузки (доставки)",
+        openapi_examples={
+            "none": {"summary": "Без фильтра", "value": ""},
+            "spb": {"summary": "Санкт-Петербург", "value": "Санкт-Петербург"},
+        },
+    ),
 ) -> OrderFilterParams:
     return OrderFilterParams(
         q=q,
@@ -153,7 +219,13 @@ def _filter_params(
 @router.get(
     "/export-canonical.xlsx",
     summary="Массовая выгрузка в эталонный Excel (.xlsx)",
-    description="Выгружает отобранные по фильтрам заявки в эталонном 15-колоночном формате (при `include_guids=true` добавляются `order_guid` и `row_guid`).",
+    description=(
+        "Выгружает отобранные по фильтрам заявки в эталонном 15-колоночном формате "
+        "(при `include_guids=true` добавляются `GUID заявки` и `GUID строки`).\n\n"
+        "**Примеры запросов:**\n"
+        "- По ИНН с GUID: `/api/v1/orders/export-canonical.xlsx?inn=7718980630&include_guids=true`\n"
+        "- По периоду отгрузки и адресу: `/api/v1/orders/export-canonical.xlsx?departure_date_from=01.12.2026&departure_date_to=31.12.2026&address=Москва`"
+    ),
 )
 async def export_bulk_canonical_xlsx(
     status_filter: str | None = Query(default=None, alias="status", description="Фильтр по статусу заявки"),
@@ -200,10 +272,35 @@ async def export_bulk_canonical_csv(
     "",
     response_model=list[OrderSummaryOut],
     summary="Список заявок с фильтрами",
-    description="Возвращает перечень заявок с фильтрацией по статусу, ИНН, дате отгрузки, адресам и GUID.",
+    description=(
+        "Возвращает список загруженных заявок (документов) с фильтрацией по статусу, ИНН, дате отгрузки, адресам и GUID.\n\n"
+        "> **Важно:** 1 элемент ответа = 1 загруженный файл/документ (поле `items_count` показывает число строк внутри файла; "
+        "сами строки таблицы возвращаются в `GET /api/v1/orders/{order_id}` и `GET /api/v1/1c/orders`). "
+        "Статус очереди задач и карантина см. в `GET /api/v1/orders/stats`.\n\n"
+        "**Примеры запросов с фильтрами:**\n"
+        "- Все заявки (по умолчанию): `/api/v1/orders?limit=50&offset=0`\n"
+        "- По статусу: `/api/v1/orders?status=needs_review` или `/api/v1/orders?status=ready_for_1c`\n"
+        "- По ИНН заказчика: `/api/v1/orders?inn=7718980630`\n"
+        "- По точной дате отгрузки: `/api/v1/orders?departure_date=04.12.2026`\n"
+        "- По периоду отгрузки: `/api/v1/orders?departure_date_from=01.12.2026&departure_date_to=31.12.2026`\n"
+        "- По адресу (погрузка или выгрузка): `/api/v1/orders?address=Почтовая`\n"
+        "- По адресам отправления и назначения: `/api/v1/orders?origin_address=Москва&dest_address=Санкт-Петербург`\n"
+        "- По GUID документа или строки: `/api/v1/orders?order_guid=<UUID>` или `/api/v1/orders?row_guid=<UUID>`\n"
+        "- Комбинированный фильтр: `/api/v1/orders?inn=7718980630&departure_date_from=01.12.2026&address=Литвиново`"
+    ),
 )
 async def list_orders(
-    status_filter: str | None = Query(default=None, alias="status", description="Статус заявки (`needs_review`, `ready_for_1c`, `synced_to_1c`, `error_1c`)"),
+    status_filter: str | None = Query(
+        default=None,
+        alias="status",
+        description="Статус заявки (`needs_review`, `ready_for_1c`, `synced_to_1c`, `error_1c`)",
+        openapi_examples={
+            "none": {"summary": "Все статусы", "value": ""},
+            "needs_review": {"summary": "На проверке", "value": "needs_review"},
+            "ready_for_1c": {"summary": "Готовы для 1С", "value": "ready_for_1c"},
+            "synced_to_1c": {"summary": "Выгружены в 1С", "value": "synced_to_1c"},
+        },
+    ),
     filters: OrderFilterParams = Depends(_filter_params),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),

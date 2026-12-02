@@ -26,7 +26,7 @@ from app.workers.common import listen_pg_channels, update_heartbeat
 
 logger = logging.getLogger(__name__)
 
-SUPPORTED_EXTS = {".xls", ".xlsx", ".pdf", ".html", ".htm", ".xml"}
+SUPPORTED_EXTS = {".xls", ".xlsx", ".pdf", ".csv", ".html", ".htm", ".xml"}
 
 
 def _decode_mime_header(val: str | None) -> str:
@@ -64,6 +64,8 @@ def _extract_email_parts(msg: Message) -> tuple[str | None, str | None, list[tup
                 "application/pdf",
                 "application/vnd.ms-excel",
                 "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                "text/csv",
+                "application/csv",
             ):
                 files.append((filename or f"attachment{ext or '.bin'}", payload))
             continue
@@ -181,92 +183,107 @@ async def poll_imap_once() -> dict[str, Any]:
             return {"status": "error", "error": str(exc)}
 
         ingested_jobs = 0
+        skipped_emails = 0
+        failed_emails = 0
+        seen_msg_ids: set[str] = set()
         for item in batch:
             uid = item["uid"]
             raw_bytes = item["raw_bytes"]
-            msg = email.message_from_bytes(raw_bytes)
-            message_id = (msg.get("Message-ID") or "").strip()[:512] or None
+            try:
+                msg = email.message_from_bytes(raw_bytes)
+                message_id = (msg.get("Message-ID") or "").strip()[:512] or None
 
-            if message_id:
-                dup = (
-                    await db.execute(
-                        select(EmailMessage.id).where(EmailMessage.message_id == message_id)
+                if message_id:
+                    if message_id in seen_msg_ids:
+                        skipped_emails += 1
+                        continue
+                    dup = (
+                        await db.execute(
+                            select(EmailMessage.id).where(EmailMessage.message_id == message_id)
+                        )
+                    ).scalar_one_or_none()
+                    if dup:
+                        seen_msg_ids.add(message_id)
+                        skipped_emails += 1
+                        continue
+                    seen_msg_ids.add(message_id)
+
+                sender_name_raw, sender_addr = parseaddr(msg.get("From") or "")
+                sender_email = sender_addr.lower().strip() or None
+                sender_name = _decode_mime_header(sender_name_raw) or None
+
+                if allowed_senders and sender_email:
+                    domain = sender_email.split("@")[-1]
+                    if sender_email not in allowed_senders and domain not in allowed_senders:
+                        logger.info("Skipping email from %s (not in allowed_senders)", sender_email)
+                        skipped_emails += 1
+                        continue
+
+                subject = _decode_mime_header(msg.get("Subject")) or None
+                received_at = None
+                if msg.get("Date"):
+                    try:
+                        dt = parsedate_to_datetime(msg["Date"])
+                        received_at = dt if dt.tzinfo else dt.replace(tzinfo=UTC)
+                    except Exception:
+                        received_at = None
+
+                async with db.begin_nested():
+                    eml_path, _ = save_bytes_to_storage(raw_bytes, f"uid_{uid}.eml", subdir="emails")
+                    body_text, body_html, attachments = _extract_email_parts(msg)
+
+                    email_row = EmailMessage(
+                        imap_folder=folder,
+                        uidvalidity=uidvalidity,
+                        imap_uid=uid,
+                        message_id=message_id,
+                        sender_email=sender_email,
+                        sender_name=sender_name,
+                        subject=subject,
+                        received_at=received_at,
+                        raw_eml_path=str(eml_path),
+                        body_text=body_text,
+                        body_html=body_html,
                     )
-                ).scalar_one_or_none()
-                if dup:
-                    continue
-
-            sender_name_raw, sender_addr = parseaddr(msg.get("From") or "")
-            sender_email = sender_addr.lower().strip() or None
-            sender_name = _decode_mime_header(sender_name_raw) or None
-
-            if allowed_senders and sender_email:
-                domain = sender_email.split("@")[-1]
-                if sender_email not in allowed_senders and domain not in allowed_senders:
-                    logger.info("Skipping email from %s (not in allowed_senders)", sender_email)
-                    continue
-
-            subject = _decode_mime_header(msg.get("Subject")) or None
-            received_at = None
-            if msg.get("Date"):
-                try:
-                    dt = parsedate_to_datetime(msg["Date"])
-                    received_at = dt if dt.tzinfo else dt.replace(tzinfo=UTC)
-                except Exception:
-                    received_at = None
-
-            eml_path, _ = save_bytes_to_storage(raw_bytes, f"uid_{uid}.eml", subdir="emails")
-            body_text, body_html, attachments = _extract_email_parts(msg)
-
-            email_row = EmailMessage(
-                imap_folder=folder,
-                uidvalidity=uidvalidity,
-                imap_uid=uid,
-                message_id=message_id,
-                sender_email=sender_email,
-                sender_name=sender_name,
-                subject=subject,
-                received_at=received_at,
-                raw_eml_path=str(eml_path),
-                body_text=body_text,
-                body_html=body_html,
-            )
-            db.add(email_row)
-            await db.flush()
-
-            if attachments:
-                for fname, data in attachments:
-                    att_path, digest = save_bytes_to_storage(data, fname, subdir="attachments")
-                    fmt = detect_file_format(att_path, fname)
-                    att = Attachment(
-                        email_id=email_row.id,
-                        filename=fname,
-                        detected_format=fmt,
-                        sha256=digest,
-                        file_size=len(data),
-                        storage_path=str(att_path),
-                        source_type="imap",
-                    )
-                    db.add(att)
+                    db.add(email_row)
                     await db.flush()
-                    db.add(ProcessingJob(attachment_id=att.id, status="pending"))
-                    ingested_jobs += 1
-            elif (body_html and "<table" in body_html.lower()) or (body_text and len(body_text) > 20):
-                body_bytes = (body_html or body_text or "").encode("utf-8")
-                att_path, digest = save_bytes_to_storage(body_bytes, "email_body.html", subdir="attachments")
-                att = Attachment(
-                    email_id=email_row.id,
-                    filename=f"body_{uid}.html",
-                    detected_format="email_body",
-                    sha256=digest,
-                    file_size=len(body_bytes),
-                    storage_path=str(att_path),
-                    source_type="imap",
-                )
-                db.add(att)
-                await db.flush()
-                db.add(ProcessingJob(attachment_id=att.id, status="pending"))
-                ingested_jobs += 1
+
+                    if attachments:
+                        for fname, data in attachments:
+                            att_path, digest = save_bytes_to_storage(data, fname, subdir="attachments")
+                            fmt = detect_file_format(att_path, fname)
+                            att = Attachment(
+                                email_id=email_row.id,
+                                filename=fname,
+                                detected_format=fmt,
+                                sha256=digest,
+                                file_size=len(data),
+                                storage_path=str(att_path),
+                                source_type="imap",
+                            )
+                            db.add(att)
+                            await db.flush()
+                            db.add(ProcessingJob(attachment_id=att.id, status="pending"))
+                            ingested_jobs += 1
+                    elif (body_html and "<table" in body_html.lower()) or (body_text and len(body_text) > 20):
+                        body_bytes = (body_html or body_text or "").encode("utf-8")
+                        att_path, digest = save_bytes_to_storage(body_bytes, "email_body.html", subdir="attachments")
+                        att = Attachment(
+                            email_id=email_row.id,
+                            filename=f"body_{uid}.html",
+                            detected_format="email_body",
+                            sha256=digest,
+                            file_size=len(body_bytes),
+                            storage_path=str(att_path),
+                            source_type="imap",
+                        )
+                        db.add(att)
+                        await db.flush()
+                        db.add(ProcessingJob(attachment_id=att.id, status="pending"))
+                        ingested_jobs += 1
+            except Exception as item_exc:
+                failed_emails += 1
+                logger.warning("Failed to ingest IMAP email uid=%s: %s", uid, item_exc)
 
         if ingested_jobs > 0:
             await db.execute(text("SELECT pg_notify('jobs_available', 'imap')"))
@@ -275,9 +292,15 @@ async def poll_imap_once() -> dict[str, Any]:
             db,
             "imap_ingestor",
             "ok",
-            {"folder": folder, "last_batch_emails": len(batch), "queued_jobs": ingested_jobs},
+            {
+                "folder": folder,
+                "last_batch_emails": len(batch),
+                "queued_jobs": ingested_jobs,
+                "skipped_emails": skipped_emails,
+                "failed_emails": failed_emails,
+            },
         )
-        return {"status": "ok", "emails": len(batch), "jobs": ingested_jobs}
+        return {"status": "ok", "emails": len(batch), "jobs": ingested_jobs, "skipped": skipped_emails, "failed": failed_emails}
 
 
 async def run_imap_ingestor() -> None:
