@@ -297,11 +297,39 @@ def test_duplicate_dest_headers_disambiguated_by_sample_rows(tmp_path: Path):
         "ТД Перекресток", "141533, МО., г.Солнечногорск, д. Литвиново",
         "20.10.2026", "6", "850", "85000",
     ])
+    ws.append([
+        "7840498070", "3", "10700", "Склад -Дверь",
+        "г.п. Федоровское, ул. Почтовая д. 18 А", "20.10.2026",
+        "Технология питания", "143180, Московская обл. г. Звенигород, Проектируемый проезд дом 10 вл.15",
+        "21.10.2026", "25", "3388", "85000",
+    ])
+    ws.append([
+        "7840498070", "4", "10701", "Склад -Дверь",
+        "г.п. Федоровское, ул. Почтовая д. 18 А", "20.10.2026",
+        "ИВЛ", "142450, МО, Ногинский р-н, с/п Буньковское, пос. Затишье, тер. \"Технопарк Успенский\", дом. 6, строение 8",
+        "21.10.2026", "10", "1200", "85000",
+    ])
     wb.save(str(xlsx))
 
     payload = build_order_payload(parse_document_file(xlsx, "grando_dup.xlsx"))
-    assert len(payload.items) == 2
+    assert len(payload.items) == 4
     assert payload.items[0].consignee == "ЛФБ ТД ООО"
     assert payload.items[0].raw_address == "119361, Москва г, ул Никулинская, д. 35, стр. 1"
     assert payload.items[1].consignee == "ТД Перекресток"
     assert payload.items[1].raw_address == "141533, МО., г.Солнечногорск, д. Литвиново"
+    assert payload.items[2].consignee == "Технология питания"
+    assert payload.items[2].raw_address == "143180, Московская обл. г. Звенигород, Проектируемый проезд дом 10 вл.15"
+    assert payload.items[3].consignee == "ИВЛ"
+    assert payload.items[3].raw_address == "142450, МО, Ногинский р-н, с/п Буньковское, пос. Затишье, тер. \"Технопарк Успенский\", дом. 6, строение 8"
+
+    # Даже если в таблице только одна колонка 'Адрес назначения', но в ячейке указана организация без адреса ("Макрон", "Технология питания"), она не попадает в raw_address
+    xlsx_single = tmp_path / "single_org_col.xlsx"
+    wb_s = openpyxl.Workbook()
+    ws_s = wb_s.active
+    ws_s.append(["ИНН ЗАКАЗЧИКА", "Адрес отправления", "Адрес назначения"])
+    ws_s.append(["7840498070", "Технология питания", "Макрон"])
+    wb_s.save(str(xlsx_single))
+    p_s = build_order_payload(parse_document_file(xlsx_single, "single_org.xlsx"))
+    assert p_s.items[0].origin_raw_address is None
+    assert p_s.items[0].raw_address is None
+    assert p_s.items[0].consignee == "Макрон"

@@ -375,30 +375,39 @@ _LEGAL_ENTITY_RE = re.compile(
     r"(?<![а-яё])(?:ооо|оао|зао|пао|ао|тд|тк|гк|ип|кфх|нпо|fmcg|llc|ltd)(?![а-яё])",
     re.IGNORECASE,
 )
-_KNOWN_BRAND_NON_ADDR_RE = re.compile(
-    r"^(?:тд\s+)?(?:перекресток|магнит|светофор|пятерочка|лента|дикси|ашан|макрон|вкусвилл|ивл)(?:\s+[а-яёa-z0-9\"«».\-]+){0,2}$",
+_KNOWN_LOCALITY_WORDS_RE = re.compile(
+    r"(?<![а-яё])(?:" + "|".join(re.escape(k) for k in LOCALITY_PARENT_MAP) + r")(?![а-яё])",
     re.IGNORECASE,
 )
+_STREET_NUMBER_PAIR_RE = re.compile(r"[а-яё]{4,}\s*,\s*\d{1,4}\b", re.IGNORECASE)
 _STRICT_ADDR_MARKER_RE = re.compile(
-    r"(?:\b[1-6]\d{5}\b|\b(?:ул\.?|улица|пр-?кт|просп\.?|пр-?д|проезд|пер\.?|переулок|ш\.?|шоссе|б-р|бульвар|наб\.?|площадь|пл\.|мкр\.?|кв-л|линия|обл\.?|область|край|респ\.?|р-н|район|г\.|город|пгт|дп|нп|ст-ца|хутор|село|деревня|пос\.?|пос[её]лок|д\.\s*\d|дом\s*№?\s*\d|стр\.|к\.\s*\d|влд\.|соор\.)\b)",
+    r"(?:\b[1-6]\d{5}\b"
+    r"|(?<![а-яё])(?:МО|ЛО|Мск|СПб)(?![а-яё])"
+    r"|\b(?:ул\.?|улица|пр-?кт|просп\.?|пр-?д|проезд|пер\.?|переулок|ш\.?|шоссе|б-р|бульвар|наб\.?|площадь|пл\.|мкр\.?|кв-л|линия|"
+    r"обл\.?|область|край|респ\.?|р-н|район|округ|посел[её]к|поселение|[сг]\s*/\s*п|г\.?\s*о\.?|м\.?\s*о\.?|м\.?\s*р-?н|г\.?\s*п\.?|с\.?\s*п\.?|"
+    r"г\.|город|пгт|дп|нп|ст-ца|хутор|село|деревня|пос\.?|тер\.?|территория|"
+    r"д\.\s*\d|дом\.?\s*№?\s*\d|к\.\s*\d|корп\.?|корпус|стр\.?|строение|соор\.?|сооружение|влд\.?|вл\.?|владение|зд\.?)\b)",
     re.IGNORECASE,
 )
+
+
+def has_address_signals(text: str | None) -> bool:
+    """Проверяет наличие явных адресных признаков (отличает реальный адрес от названия организации/контрагента)."""
+    txt = (text or "").strip()
+    if not txt:
+        return False
+    return bool(
+        _STRICT_ADDR_MARKER_RE.search(txt)
+        or CITY_INDICATOR_RE.search(txt)
+        or REGION_INDICATOR_RE.search(txt)
+        or _KNOWN_LOCALITY_WORDS_RE.search(txt)
+        or _STREET_NUMBER_PAIR_RE.search(txt)
+    )
 
 
 def is_non_address_org_only(raw_text: str | None, cleaned_text: str = "") -> bool:
-    """Отсекает названия юрлиц/брендов без адресных признаков (например: 'ЛФБ ТД ООО', 'ТД Перекресток', 'ИВЛ')."""
-    txt = (cleaned_text or raw_text or "").strip()
-    if not txt:
-        return True
-    if _STRICT_ADDR_MARKER_RE.search(txt) or CITY_INDICATOR_RE.search(txt) or REGION_INDICATOR_RE.search(txt):
-        return False
-    if _LEGAL_ENTITY_RE.search(txt) or _KNOWN_BRAND_NON_ADDR_RE.match(txt):
-        return True
-    # Короткая аббревиатура без цифр и запятых (<= 4 символов, например "ИВЛ")
-    compact = re.sub(r"[^А-ЯЁа-яёA-Za-z0-9]", "", txt)
-    if len(compact) <= 4 and not any(ch.isdigit() for ch in compact):
-        return True
-    return False
+    """Отсекает любые неадресные строки (названия компаний, бренды, 'Технология питания', 'Макрон', 'ИВЛ')."""
+    return not (has_address_signals(raw_text) or has_address_signals(cleaned_text))
 
 
 def canonical_1c_mun_type(short_or_full: str | None) -> tuple[str, str]:
@@ -466,14 +475,16 @@ def _normalize_spacing_and_abbrev(text: str) -> str:
         (r"\bвн\.?\s*тер\.?(?=\s+)", "внутригородская территория"),
         (r"\bвн\.?\s*р-?н\.?(?=\s+)", "внутригородской район"),
         (r"\bг\.?\s*п\.?(?=\s+[А-ЯЁа-яё])", "городское поселение"),
+        (r"\bг\s*/\s*п\b", "городское поселение"),
         (r"\bс\.?\s*п\.?(?=\s+[А-ЯЁа-яё])", "сельское поселение"),
+        (r"\bс\s*/\s*п\b", "сельское поселение"),
         (r"\bмеж\.?\s*тер\.?(?=\s+)", "межселенная территория"),
         (r"(?<![а-яё])обл\.?(?=\s|,|$)", "область"),
         (r"(?<![а-яё])р-н(?=\s|,|$)", "район"),
         (r"\bпос\.(?=\s+[А-ЯЁа-яё])", "п."),
         (r"\bпросп\.?(?=\s+[А-ЯЁа-яё])", "пр-кт"),
         (r"\bкорп\.?(?=\s*[0-9А-ЯЁа-яё])", "к."),
-        (r"\bдом\s*№?\s*", "д. "),
+        (r"\bдом\.?\s*№?\s*", "д. "),
         (r"\bУлица\b", "ул."),
         (r"\bПроезд\b", "пр-д"),
     ]

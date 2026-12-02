@@ -276,9 +276,10 @@ async def test_address_cleanup_org_guard_and_moscow_ranking(
 
     # 4. Юрлица/аббревиатуры без адреса не ломаются Наташей и не уходят в ФИАС
     assert "Сидоров" in preprocess_address("ООО Сидоров").cleaned_full
-    for bad in ("ЛФБ ТД ООО", "ТД Перекресток", "ООО Сигнал", "ИВЛ"):
+    for bad in ("ЛФБ ТД ООО", "ТД Перекресток", "ООО Сигнал", "ИВЛ", "Технология питания", "Макрон", "ООО Джи Эф Си"):
         assert is_non_address_org_only(bad) is True
     assert is_non_address_org_only("119361, Москва г, ул Никулинская, д. 35, стр. 1") is False
+    assert is_non_address_org_only("142450, МО, Ногинский р-н, с/п Буньковское, пос. Затишье, тер. \"Технопарк Успенский\", дом. 6, строение 8") is False
 
     mock_fias = AsyncMock(return_value=None)
     monkeypatch.setattr("app.services.address.engine.resolve_via_fias_public", mock_fias)

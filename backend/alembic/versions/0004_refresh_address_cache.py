@@ -35,6 +35,9 @@ def upgrade() -> None:
                 OR canonical_key LIKE '%ооо%'
                 OR canonical_key LIKE '%тд перекресток%'
                 OR canonical_key LIKE '%ял мск%'
+                OR canonical_key LIKE '%технология питания%'
+                OR canonical_key LIKE '%макрон%'
+                OR canonical_key LIKE '%джи эф%'
                 OR canonical_key LIKE 'ивл|%'
                 OR (building_norm != '' AND normalized_address NOT LIKE '%стр.%' AND normalized_address NOT LIKE '%соор.%')
               )

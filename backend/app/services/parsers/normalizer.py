@@ -6,6 +6,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
+from app.services.address.enricher import has_address_signals
 from app.services.parsers.detector import detect_file_format
 from app.services.parsers.excel_parser import (
     parse_csv_file,
@@ -326,12 +327,8 @@ def normalize_date_str(val: str | None) -> str | None:
     return s[:64]
 
 
-_ADDR_LIKE_CELL_RE = re.compile(
-    r"(?:\b[1-6]\d{5}\b|\b(?:ул\.?|улица|пр-?кт|просп\.?|проезд|пр-?д|ш\.?|шоссе|пер\.?|бульвар|б-р|наб\.?|пл\.?|мкр\.?|д\.|дом|стр\.?|к\.|корп\.?|вл\.?|влд\.?|обл\.?|область|край|респ\.?|г\.?\s*[А-ЯЁ]|пос\.?|пгт|деревня|дер\.?|село|ст-ца|хутор)\b)",
-    re.IGNORECASE,
-)
 _ORG_LIKE_CELL_RE = re.compile(
-    r"(?:\b(?:ооо|оао|зао|пао|ао|тд|тк|гк|ип|чп|кфх)\b|перекрест|светофор|магнит|пятерочк|лента|дикси|ашан|вкусвилл|яндекс)",
+    r"(?:\b(?:ооо|оао|зао|пао|ао|тд|тк|гк|ип|чп|кфх)\b|перекрест|светофор|магнит|пятерочк|лента|дикси|ашан|вкусвилл|яндекс|технология|макрон|ивл)",
     re.IGNORECASE,
 )
 
@@ -343,22 +340,22 @@ def _column_sample_bonus(role: str, col_idx: int, sample_rows: list[list[str]] |
     if not vals:
         return 0
     total = len(vals)
-    addr_hits = sum(1 for v in vals if _ADDR_LIKE_CELL_RE.search(v))
-    org_hits = sum(1 for v in vals if _ORG_LIKE_CELL_RE.search(v) and not _ADDR_LIKE_CELL_RE.search(v))
+    addr_hits = sum(1 for v in vals if has_address_signals(v))
+    non_addr_hits = total - addr_hits
     if role in ("dest_address", "origin_address"):
         bonus = 0
         if addr_hits * 2 >= total:
-            bonus += 40
+            bonus += 50
         elif addr_hits > 0:
-            bonus += 15
-        if org_hits * 2 >= total and addr_hits == 0:
-            bonus -= 45
+            bonus += 20
+        elif non_addr_hits == total:
+            bonus -= 60
         return bonus
     if role == "consignee":
-        if org_hits > 0 and addr_hits == 0:
-            return 30
+        if non_addr_hits > 0 and addr_hits == 0:
+            return 35
         if addr_hits * 2 >= total:
-            return -30
+            return -35
     return 0
 
 
@@ -451,13 +448,13 @@ def extract_metadata_from_lines(lines: list[str]) -> dict[str, str | None]:
             m = ORIGIN_HEADER_RE.search(line)
             if m:
                 addr = m.group(1).strip(" ;.")
-                if len(addr) >= 5:
+                if len(addr) >= 5 and has_address_signals(addr):
                     meta["origin_raw_address"] = addr
         if not meta["raw_address"]:
             m = DEST_HEADER_RE.search(line)
             if m:
                 addr = m.group(1).strip(" ;.")
-                if len(addr) >= 5:
+                if len(addr) >= 5 and has_address_signals(addr):
                     meta["raw_address"] = addr
         if not meta["counterparty_name"]:
             m = HEADER_BUYER_RE.search(line)
@@ -617,9 +614,11 @@ def _try_extract_key_value_order(
         k = raw_k.lower().replace("bec", "вес").replace("kr", "кг").strip(" :")
         v = raw_v.strip()
         if any(p in k for p in ("место погрузки", "адрес погрузки", "адрес отправления")):
-            origin_addr = origin_addr or v
+            if v and has_address_signals(v):
+                origin_addr = origin_addr or v
         elif any(p in k for p in ("место выгрузки", "адрес выгрузки", "адрес разгрузки")):
-            dest_addr = dest_addr or v
+            if v and has_address_signals(v):
+                dest_addr = dest_addr or v
         elif any(p in k for p in ("дата погрузки", "дата отправления")):
             dm = DATE_RE.search(v)
             dep_date = normalize_date_str(dm.group(1)) if dm else v[:64]
@@ -809,10 +808,29 @@ def build_order_payload(
         row_num = _get("row_num") or str(len(items) + 1)
         doc_num = raw_doc_cell or meta["order_number"] or (_get("row_num") or None)
         transport_type = _get("transport_type") or None
-        origin_addr = raw_orig_cell or meta["origin_raw_address"]
+        origin_addr_candidate = raw_orig_cell or meta["origin_raw_address"]
+        origin_addr = origin_addr_candidate if has_address_signals(origin_addr_candidate) else None
+        if not origin_addr and has_address_signals(meta["origin_raw_address"]):
+            origin_addr = meta["origin_raw_address"]
+
         dep_date = normalize_date_str(_get("departure_date")) or meta["order_date"]
         consignee = raw_cons_cell or meta["consignee"] or meta["counterparty_name"]
-        dest_addr = raw_dest_cell or meta["raw_address"]
+
+        # В адрес назначения подставляем ТОЛЬКО реальный адрес; организации/названия уходят в грузополучатель
+        dest_addr = raw_dest_cell if has_address_signals(raw_dest_cell) else None
+        if raw_dest_cell and not dest_addr and not consignee:
+            consignee = raw_dest_cell
+        if not dest_addr:
+            for c_idx, cell_val in enumerate(row):
+                if c_idx == col_map.get("origin_address"):
+                    continue
+                hdr_low = sheet.headers[c_idx].lower() if c_idx < len(sheet.headers) else ""
+                if any(k in hdr_low for k in ("адрес", "назнач", "достав", "выгруз", "разгруз", "куда")):
+                    if has_address_signals(cell_val):
+                        dest_addr = cell_val.strip()
+                        break
+        if not dest_addr and has_address_signals(meta["raw_address"]):
+            dest_addr = meta["raw_address"]
 
         if not consignee and dest_addr:
             extracted_cons, clean_dest = _split_consignee_from_address(dest_addr)
