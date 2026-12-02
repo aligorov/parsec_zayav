@@ -48,7 +48,7 @@ def test_parse_exact_user_canonical_two_row_csv(tmp_path: Path):
     assert row.pallets == Decimal("12")
     assert row.weight_kg == Decimal("8400")
     assert row.volume_m3 == Decimal("18.5")
-    assert row.temperature_regime == "+2..+6"
+    assert row.temperature_regime == "+2 +4"
     assert row.cost == Decimal("95000")
     assert row.comment == "Рампа 4"
 
@@ -79,7 +79,7 @@ def test_heterogeneous_client_excel_normalized_to_canonical_fields(tmp_path: Pat
     assert it.pallets == Decimal("22")
     assert it.weight_kg == Decimal("14500.0")  # тонны переведены в кг!
     assert it.volume_m3 == Decimal("45.2")
-    assert it.temperature_regime == "-18 C"
+    assert it.temperature_regime == "-18"
     assert it.cost == Decimal("125000")
     assert it.comment == "Звонить за час"
 
@@ -271,7 +271,7 @@ def test_real_grando_two_row_and_ostankino_banner_and_kv_pdf(tmp_path: Path):
     assert p_kv.items[0].departure_date == "03.12.2026"
     assert p_kv.items[0].arrival_date == "04.12.2026"
     assert p_kv.items[0].weight_kg == Decimal("20")
-    assert p_kv.items[0].temperature_regime == "-20C"
+    assert p_kv.items[0].temperature_regime == "-18"
 
 
 def test_duplicate_dest_headers_disambiguated_by_sample_rows(tmp_path: Path):
@@ -333,3 +333,21 @@ def test_duplicate_dest_headers_disambiguated_by_sample_rows(tmp_path: Path):
     assert p_s.items[0].origin_raw_address is None
     assert p_s.items[0].raw_address is None
     assert p_s.items[0].consignee == "Макрон"
+
+
+def test_temperature_regime_normalization_boundaries_and_export():
+    from app.services.parsers.normalizer import sanitize_spreadsheet_cell
+    from app.services.parsers.temperature import normalize_temperature_regime
+
+    for raw in ("-6 +6", "-6..+6", "-6", "-2..+4", "0..+4", "+2 +6 С", "+2..+6", "+4", "0", "+2-6", "охлажденная"):
+        assert normalize_temperature_regime(raw) == "+2 +4", f"failed for {raw!r}"
+
+    for raw in ('"-18 С градуса', "-18", "-18 C", "-20..-18", "-18-20", "-7", "-6.1", "-10..0", "ниже -6", "заморозка"):
+        assert normalize_temperature_regime(raw) == "-18", f"failed for {raw!r}"
+
+    assert normalize_temperature_regime("+15..+25") == "+15..+25"
+    assert normalize_temperature_regime("-") is None
+    assert normalize_temperature_regime(None) is None
+
+    assert sanitize_spreadsheet_cell("+2 +4") == "+2 +4"
+    assert sanitize_spreadsheet_cell("-18") == "-18"

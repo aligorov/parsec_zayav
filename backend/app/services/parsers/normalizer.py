@@ -16,6 +16,7 @@ from app.services.parsers.excel_parser import (
     parse_xml_spreadsheetml,
 )
 from app.services.parsers.pdf_parser import parse_pdf
+from app.services.parsers.temperature import normalize_temperature_regime
 from app.services.parsers.types import ParsedDocument, ParsedSheet
 
 # Эталонный 15-колоночный шаблон заявки (логистика / перевозки) + legacy товарные поля
@@ -283,7 +284,9 @@ def sanitize_spreadsheet_cell(value: Any) -> str:
         return ""
     s = str(value)
     if s and s[0] in ("=", "+", "-", "@", "\t", "\r"):
-        if s[0] == "-" and re.fullmatch(r"-\d+(?:[.,]\d+)?", s.strip()):
+        if re.fullmatch(r"-\d+(?:[.,]\d+)?", s.strip()) or re.fullmatch(
+            r"[+\-]\d+(?:[.,]\d+)?(?:\s+[+\-]\d+(?:[.,]\d+)?)?", s.strip()
+        ):
             return s
         return "'" + s
     return s
@@ -471,7 +474,7 @@ def extract_metadata_from_lines(lines: list[str]) -> dict[str, str | None]:
         if not meta["temperature_regime"]:
             m = TEMP_HEADER_RE.search(line)
             if m:
-                meta["temperature_regime"] = m.group(1).strip(" ;.")[:64]
+                meta["temperature_regime"] = normalize_temperature_regime(m.group(1).strip(" ;.")[:64])
     return meta
 
 
@@ -643,6 +646,8 @@ def _try_extract_key_value_order(
             cost = cost or parse_decimal(v)
         elif any(p in k for p in ("наименование", "груз", "тара", "конт. тел")):
             cargo_notes.append(f"{raw_k.rstrip(':')} {v}")
+
+    temp_regime = normalize_temperature_regime(temp_regime)
 
     if not origin_addr and not dest_addr:
         return None
@@ -843,7 +848,7 @@ def build_order_payload(
             weight_val = weight_val * Decimal("1000")
 
         volume_val = parse_decimal(_get("volume_m3"))
-        temp_val = _get("temperature_regime") or meta["temperature_regime"]
+        temp_val = normalize_temperature_regime(_get("temperature_regime") or meta["temperature_regime"])
 
         cost_val = parse_decimal(_get("cost"))
         if cost_val is None:

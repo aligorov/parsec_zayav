@@ -29,6 +29,7 @@ from app.services.parsers.normalizer import (
     parse_document_file,
     sanitize_spreadsheet_cell,
 )
+from app.services.parsers.temperature import normalize_temperature_regime
 from app.services.retention_service import cleanup_expired_orders
 from app.services.settings_service import get_setting_group
 
@@ -506,7 +507,7 @@ async def apply_manual_review(
                     pallets=item_in.pallets,
                     weight_kg=item_in.weight_kg,
                     volume_m3=item_in.volume_m3,
-                    temperature_regime=item_in.temperature_regime,
+                    temperature_regime=normalize_temperature_regime(item_in.temperature_regime),
                     cost=item_in.cost,
                     comment=item_in.comment,
                     article=item_in.article,
