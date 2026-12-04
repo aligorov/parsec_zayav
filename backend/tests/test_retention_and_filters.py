@@ -544,3 +544,18 @@ async def test_orders_list_and_items_after_seq_cursor(
     )
     assert ri_empty.status_code == 200
     assert ri_empty.json() == []
+
+    # 5. Массовый экспорт с after_seq, limit и is_duplicate=false/true
+    exp_csv = await api_client.get(
+        "/api/v1/orders/export-canonical.csv?after_seq=101&limit=10&departure_date_from=01.12.2026&is_duplicate=false",
+        headers=ui_headers,
+    )
+    assert exp_csv.status_code == 200
+    assert "CUR-103" in exp_csv.content.decode("utf-8-sig")
+    assert "CUR-101" not in exp_csv.content.decode("utf-8-sig")
+
+    exp_xlsx_empty = await api_client.get(
+        "/api/v1/orders/export-canonical.xlsx?status=duplicate&limit=5",
+        headers=ui_headers,
+    )
+    assert exp_xlsx_empty.status_code == 200

@@ -252,6 +252,7 @@ async def reparse_all_orders(db: AsyncSession = Depends(get_db)) -> dict:
                 await process_attachment_to_order(db, o.attachment_id, existing_order_id=o.id)
                 reparsed += 1
             except Exception as exc:
+                await db.rollback()
                 failed.append(f"{o.id}: {exc}")
     if queued_pdf > 0:
         await db.commit()
@@ -365,15 +366,20 @@ def _filter_params(
     ),
 )
 async def export_bulk_canonical_xlsx(
-    status_filter: str | None = Query(default=None, alias="status", description="Фильтр по статусу заявки"),
+    status_filter: str | None = Query(default=None, alias="status", description="Фильтр по статусу заявки (включая `duplicate`)"),
+    is_duplicate: bool | None = Query(default=None, description="Фильтр по признаку дубля (`true` / `false`)"),
+    after_seq: int | None = Query(default=None, ge=0, description="Монотонный курсор `sync_seq`"),
+    limit: int = Query(default=500, ge=1, le=2000, description="Максимум заявок для выгрузки"),
     include_guids: bool = Query(default=False, description="Включать колонки GUID заявки и GUID строки"),
     filters: OrderFilterParams = Depends(_filter_params),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
-    stmt = select(Order).options(selectinload(Order.items)).order_by(Order.created_at.desc())
-    if status_filter:
-        stmt = stmt.where(Order.status == status_filter)
-    orders = await query_orders_with_filters(db, stmt, filters, offset=0, limit=500)
+    stmt = _build_filtered_orders_stmt(
+        status_filter=status_filter,
+        is_duplicate=is_duplicate,
+        after_seq=after_seq,
+    )
+    orders = await query_orders_with_filters(db, stmt, filters, offset=0, limit=limit)
     data = export_orders_to_canonical_xlsx_bytes(
         [(o, filter_order_items(o, filters)) for o in orders],
         include_guids=include_guids,
@@ -391,15 +397,20 @@ async def export_bulk_canonical_xlsx(
     description="Выгружает отобранные заявки в CSV (UTF-8 с BOM) с эталонной 2-строчной шапкой.",
 )
 async def export_bulk_canonical_csv(
-    status_filter: str | None = Query(default=None, alias="status", description="Фильтр по статусу заявки"),
+    status_filter: str | None = Query(default=None, alias="status", description="Фильтр по статусу заявки (включая `duplicate`)"),
+    is_duplicate: bool | None = Query(default=None, description="Фильтр по признаку дубля (`true` / `false`)"),
+    after_seq: int | None = Query(default=None, ge=0, description="Монотонный курсор `sync_seq`"),
+    limit: int = Query(default=500, ge=1, le=2000, description="Максимум заявок для выгрузки"),
     include_guids: bool = Query(default=False, description="Включать колонки GUID заявки и GUID строки"),
     filters: OrderFilterParams = Depends(_filter_params),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
-    stmt = select(Order).options(selectinload(Order.items)).order_by(Order.created_at.desc())
-    if status_filter:
-        stmt = stmt.where(Order.status == status_filter)
-    orders = await query_orders_with_filters(db, stmt, filters, offset=0, limit=500)
+    stmt = _build_filtered_orders_stmt(
+        status_filter=status_filter,
+        is_duplicate=is_duplicate,
+        after_seq=after_seq,
+    )
+    orders = await query_orders_with_filters(db, stmt, filters, offset=0, limit=limit)
     data = export_orders_to_canonical_csv_bytes(
         [(o, filter_order_items(o, filters)) for o in orders],
         include_guids=include_guids,
@@ -475,13 +486,16 @@ async def list_order_items(
 ) -> list[FlatOrderItemOut]:
     stmt = _build_filtered_orders_stmt(
         status_filter=status_filter,
-        is_duplicate=is_duplicate,
+        is_duplicate=None if is_duplicate is True else is_duplicate,
         after_seq=after_seq,
     )
     orders = await query_orders_with_filters(db, stmt, filters, offset=0, limit=500)
     flat_items: list[FlatOrderItemOut] = []
     for o in orders:
         for it in filter_order_items(o, filters):
+            row_is_dup = bool(o.is_duplicate or it.is_duplicate)
+            if is_duplicate is not None and row_is_dup != is_duplicate:
+                continue
             flat_items.append(
                 FlatOrderItemOut(
                     **_item_to_out_dict(it),
