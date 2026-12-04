@@ -19,6 +19,7 @@ type NavKey = "orders" | "addresses" | "profiles" | "settings" | "1c";
 
 export const App: React.FC = () => {
   const [user, setUser] = useState<string | null>(null);
+  const [role, setRole] = useState<"admin" | "users">("admin");
   const [checkingAuth, setCheckingAuth] = useState(true);
   const [username, setUsername] = useState("admin");
   const [password, setPassword] = useState("");
@@ -30,6 +31,7 @@ export const App: React.FC = () => {
     try {
       const res = await api.me();
       setUser(res.username);
+      setRole(res.role === "users" ? "users" : "admin");
     } catch {
       setUser(null);
     } finally {
@@ -54,6 +56,11 @@ export const App: React.FC = () => {
     try {
       const res = await api.login(username, password);
       setUser(res.username);
+      const nextRole = res.role === "users" ? "users" : "admin";
+      setRole(nextRole);
+      if (nextRole === "users" && nav === "settings") {
+        setNav("orders");
+      }
     } catch (err) {
       setAuthError((err as Error).message);
     }
@@ -113,13 +120,15 @@ export const App: React.FC = () => {
     );
   }
 
-  const navItems: Array<{ key: NavKey; label: string; icon: React.ReactNode }> = [
+  const isReadOnly = role !== "admin";
+  const allNavItems: Array<{ key: NavKey; label: string; icon: React.ReactNode; adminOnly?: boolean }> = [
     { key: "orders", label: "Заявки", icon: <Inbox className="w-4 h-4" /> },
     { key: "addresses", label: "Кэш ГАР/ФИАС", icon: <MapPin className="w-4 h-4" /> },
     { key: "profiles", label: "Профили таблиц", icon: <Layers className="w-4 h-4" /> },
-    { key: "settings", label: "Настройки", icon: <SettingsIcon className="w-4 h-4" /> },
+    { key: "settings", label: "Настройки", icon: <SettingsIcon className="w-4 h-4" />, adminOnly: true },
     { key: "1c", label: "1С OpenAPI", icon: <FileCode2 className="w-4 h-4" /> },
   ];
+  const navItems = allNavItems.filter((it) => !it.adminOnly || !isReadOnly);
 
   return (
     <div className="min-h-screen flex flex-col md:flex-row bg-slate-950 text-slate-100">
@@ -172,14 +181,19 @@ export const App: React.FC = () => {
             </div>
           )}
 
-          <div className="flex items-center justify-between pt-2 border-t border-slate-800/80">
-            <span className="text-slate-400">Оператор: {user}</span>
+          <div className="flex items-center justify-between pt-2 border-t border-slate-800/80 gap-2">
+            <div className="min-w-0">
+              <div className="text-slate-300 truncate">{user}</div>
+              <div className={`text-[10px] ${isReadOnly ? "text-amber-300" : "text-emerald-400"}`}>
+                {isReadOnly ? "Только просмотр (users)" : "Администратор"}
+              </div>
+            </div>
             <button
               onClick={async () => {
                 await api.logout();
                 setUser(null);
               }}
-              className="text-slate-400 hover:text-rose-300 inline-flex items-center gap-1 cursor-pointer"
+              className="text-slate-400 hover:text-rose-300 inline-flex items-center gap-1 cursor-pointer shrink-0"
             >
               <LogOut className="w-3.5 h-3.5" /> Выход
             </button>
@@ -188,10 +202,12 @@ export const App: React.FC = () => {
       </aside>
 
       <main className="flex-1 min-w-0 p-5 md:p-6 overflow-auto">
-        {nav === "orders" && <OrdersPage />}
-        {nav === "addresses" && <AddressesPage />}
-        {nav === "profiles" && <ProfilesPage />}
-        {nav === "settings" && <SettingsPage />}
+        {nav === "orders" && <OrdersPage readOnly={isReadOnly} />}
+        {nav === "addresses" && <AddressesPage readOnly={isReadOnly} />}
+        {nav === "profiles" && <ProfilesPage readOnly={isReadOnly} />}
+        {nav === "settings" && !isReadOnly && (
+          <SettingsPage currentUsername={user} onUsernameChanged={(u) => setUser(u)} />
+        )}
         {nav === "1c" && <OneCPage />}
       </main>
     </div>

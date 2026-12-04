@@ -16,6 +16,39 @@ class TokenResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
     username: str
+    role: str = "admin"
+
+
+class AuthMeResponse(BaseModel):
+    username: str
+    role: str = "admin"
+
+
+class ChangeCredentialsRequest(BaseModel):
+    current_password: str = Field(..., min_length=1, description="Текущий пароль")
+    new_username: str = Field(default="", max_length=64, description="Новый логин (оставьте пустым, чтобы не менять)")
+    new_password: str = Field(default="", max_length=128, description="Новый пароль (оставьте пустым, чтобы не менять)")
+
+
+class UIUserOut(BaseModel):
+    id: str
+    username: str
+    role: str = Field(description="Роль: admin (полный доступ) или users (только просмотр)")
+    is_active: bool = True
+    created_at: str = ""
+
+
+class UIUserCreateIn(BaseModel):
+    username: str = Field(..., min_length=2, max_length=64, description="Логин пользователя")
+    password: str = Field(..., min_length=4, max_length=128, description="Пароль пользователя")
+    role: str = Field(default="users", description="Роль: admin | users (только просмотр)")
+
+
+class UIUserUpdateIn(BaseModel):
+    username: str | None = Field(default=None, max_length=64, description="Новый логин")
+    password: str | None = Field(default=None, max_length=128, description="Новый пароль")
+    role: str | None = Field(default=None, description="Роль: admin | users")
+    is_active: bool | None = Field(default=None, description="Активна ли учётная запись")
 
 
 class HealthResponse(BaseModel):

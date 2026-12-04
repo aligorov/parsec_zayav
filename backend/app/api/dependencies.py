@@ -1,18 +1,30 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from fastapi import Cookie, Depends, HTTPException, Security, status
+from fastapi import Cookie, Depends, HTTPException, Request, Security, status
 from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
-from app.core.security import UI_COOKIE_NAME, hash_api_token, verify_onec_api_key, verify_ui_token
+from app.core.security import (
+    UI_COOKIE_NAME,
+    hash_api_token,
+    verify_onec_api_key,
+    verify_ui_token_with_role,
+)
 from app.models.api_token import ApiToken
 
 bearer_scheme = HTTPBearer(auto_error=False)
 api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
+
+
+@dataclass
+class UIPrincipal:
+    username: str
+    role: str  # admin | users
 
 
 async def _verify_db_api_token(
@@ -40,11 +52,13 @@ async def _verify_db_api_token(
     return row
 
 
-async def get_current_ui_user(
+async def get_current_ui_principal(
+    request: Request,
     credentials: HTTPAuthorizationCredentials | None = Security(bearer_scheme),
     session_cookie: str | None = Cookie(default=None, alias=UI_COOKIE_NAME),
     db: AsyncSession = Depends(get_db),
-) -> str:
+) -> UIPrincipal:
+    principal: UIPrincipal | None = None
     bearer_token = (
         credentials.credentials
         if credentials and credentials.scheme.lower() == "bearer"
@@ -54,26 +68,60 @@ async def get_current_ui_user(
         if bearer_token.startswith("gk_tok_"):
             tok = await _verify_db_api_token(db, bearer_token, ("all", "ui"))
             if tok:
-                return f"token:{tok.name}"
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Неверный или отозванный Bearer-токен",
-            )
-        try:
-            return verify_ui_token(bearer_token)
-        except HTTPException:
-            tok = await _verify_db_api_token(db, bearer_token, ("all", "ui"))
-            if tok:
-                return f"token:{tok.name}"
-            raise
+                principal = UIPrincipal(username=f"token:{tok.name}", role="admin")
+            else:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Неверный или отозванный Bearer-токен",
+                )
+        else:
+            try:
+                uname, role = verify_ui_token_with_role(bearer_token)
+                principal = UIPrincipal(username=uname, role=role)
+            except HTTPException:
+                tok = await _verify_db_api_token(db, bearer_token, ("all", "ui"))
+                if tok:
+                    principal = UIPrincipal(username=f"token:{tok.name}", role="admin")
+                else:
+                    raise
+    elif session_cookie:
+        uname, role = verify_ui_token_with_role(session_cookie)
+        principal = UIPrincipal(username=uname, role=role)
 
-    if session_cookie:
-        return verify_ui_token(session_cookie)
+    if principal is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Требуется авторизация (Bearer-токен или вход в Web UI)",
+        )
 
-    raise HTTPException(
-        status_code=status.HTTP_401_UNAUTHORIZED,
-        detail="Требуется авторизация (Bearer-токен или вход в Web UI)",
-    )
+    # Роль 'users' (только просмотр): запрещаем любые изменяющие запросы (POST/PUT/PATCH/DELETE), кроме выхода
+    if (
+        principal.role == "users"
+        and request.method.upper() not in ("GET", "HEAD", "OPTIONS")
+        and not request.url.path.endswith("/auth/logout")
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Недостаточно прав: учётная запись с ролью 'users' работает в режиме только просмотра",
+        )
+    return principal
+
+
+async def get_current_ui_user(
+    principal: UIPrincipal = Depends(get_current_ui_principal),
+) -> str:
+    return principal.username
+
+
+async def require_admin_user(
+    principal: UIPrincipal = Depends(get_current_ui_principal),
+) -> UIPrincipal:
+    if principal.role != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Доступ разрешён только администратору",
+        )
+    return principal
 
 
 async def require_onec_api_key(

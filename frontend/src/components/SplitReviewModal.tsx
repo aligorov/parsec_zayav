@@ -15,11 +15,12 @@ import { StatusBadge } from "./StatusBadge";
 
 interface Props {
   orderId: string;
+  readOnly?: boolean;
   onClose: () => void;
   onSaved: () => void;
 }
 
-export const SplitReviewModal: React.FC<Props> = ({ orderId, onClose, onSaved }) => {
+export const SplitReviewModal: React.FC<Props> = ({ orderId, readOnly = false, onClose, onSaved }) => {
   const [order, setOrder] = useState<OrderDetail | null>(null);
   const [oneCPayload, setOneCPayload] = useState<Record<string, unknown> | null>(null);
   const [leftTab, setLeftTab] = useState<"preview" | "1c">("preview");
@@ -327,22 +328,24 @@ export const SplitReviewModal: React.FC<Props> = ({ orderId, onClose, onSaved })
                 >
                   {order.is_duplicate ? "Снять дубль" : "Отметить дублем"}
                 </button>
-                <button
-                  onClick={async () => {
-                    setSaving(true);
-                    try {
-                      await api.reparseOrder(order.id);
-                      await loadOrder();
-                      onSaved();
-                    } finally {
-                      setSaving(false);
-                    }
-                  }}
-                  disabled={saving}
-                  className="px-2.5 py-1.5 text-xs rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 inline-flex items-center gap-1 cursor-pointer"
-                >
-                  <RefreshCw className="w-3.5 h-3.5" /> Перепарсить
-                </button>
+                {!readOnly && (
+                  <button
+                    onClick={async () => {
+                      setSaving(true);
+                      try {
+                        await api.reparseOrder(order.id);
+                        await loadOrder();
+                        onSaved();
+                      } finally {
+                        setSaving(false);
+                      }
+                    }}
+                    disabled={saving}
+                    className="px-2.5 py-1.5 text-xs rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" /> Перепарсить
+                  </button>
+                )}
               </>
             )}
             <button onClick={onClose} className="p-1.5 rounded-lg hover:bg-slate-800 text-slate-400 cursor-pointer">
@@ -826,43 +829,56 @@ export const SplitReviewModal: React.FC<Props> = ({ orderId, onClose, onSaved })
               </div>
 
               {/* Footer buttons */}
-              <div className="pt-2 border-t border-slate-800 flex items-center justify-between gap-2">
-                <button
-                  type="button"
-                  onClick={async () => {
-                    setSaving(true);
-                    try {
-                      await api.rejectOrder(order.id);
-                      onSaved();
-                      onClose();
-                    } finally {
-                      setSaving(false);
-                    }
-                  }}
-                  disabled={saving}
-                  className="px-3 py-2 text-xs rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/30 inline-flex items-center gap-1.5 cursor-pointer"
-                >
-                  <XCircle className="w-4 h-4" /> Отклонить
-                </button>
-                <div className="flex items-center gap-2">
+              {readOnly ? (
+                <div className="pt-2 border-t border-slate-800 flex items-center justify-between text-xs text-amber-300">
+                  <span>Режим только просмотра (роль users): редактирование и утверждение отключены.</span>
                   <button
                     type="button"
-                    onClick={() => handleSave(false)}
-                    disabled={saving}
-                    className="px-3.5 py-2 text-xs rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 cursor-pointer"
+                    onClick={onClose}
+                    className="px-3.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 cursor-pointer"
                   >
-                    Сохранить черновик
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleSave(true)}
-                    disabled={saving}
-                    className="px-4 py-2 text-xs font-medium rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white inline-flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <CheckCircle2 className="w-4 h-4" /> Утвердить для 1С
+                    Закрыть
                   </button>
                 </div>
-              </div>
+              ) : (
+                <div className="pt-2 border-t border-slate-800 flex items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      setSaving(true);
+                      try {
+                        await api.rejectOrder(order.id);
+                        onSaved();
+                        onClose();
+                      } finally {
+                        setSaving(false);
+                      }
+                    }}
+                    disabled={saving}
+                    className="px-3 py-2 text-xs rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/30 inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <XCircle className="w-4 h-4" /> Отклонить
+                  </button>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleSave(false)}
+                      disabled={saving}
+                      className="px-3.5 py-2 text-xs rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 cursor-pointer"
+                    >
+                      Сохранить черновик
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleSave(true)}
+                      disabled={saving}
+                      className="px-4 py-2 text-xs font-medium rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <CheckCircle2 className="w-4 h-4" /> Утвердить для 1С
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         )}

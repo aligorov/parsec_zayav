@@ -174,6 +174,14 @@ export interface RcAliasItem {
   enabled: boolean;
 }
 
+export interface UIUser {
+  id: string;
+  username: string;
+  role: "admin" | "users";
+  is_active: boolean;
+  created_at: string;
+}
+
 export interface ApiToken {
   id: string;
   name: string;
@@ -293,13 +301,41 @@ async function request<T>(url: string, init: RequestInit = {}): Promise<T> {
 }
 
 export const api = {
-  me: () => request<{ username: string }>("/api/v1/auth/me"),
+  me: () => request<{ username: string; role: "admin" | "users" }>("/api/v1/auth/me"),
   login: (username: string, password: string) =>
-    request<{ access_token: string; username: string }>("/api/v1/auth/login", {
+    request<{ access_token: string; username: string; role: "admin" | "users" }>("/api/v1/auth/login", {
       method: "POST",
       body: JSON.stringify({ username, password }),
     }),
   logout: () => request<{ status: string }>("/api/v1/auth/logout", { method: "POST" }),
+  changeOwnCredentials: (payload: {
+    current_password: string;
+    new_username?: string;
+    new_password?: string;
+  }) =>
+    request<{ access_token: string; username: string; role: "admin" | "users" }>(
+      "/api/v1/auth/credentials",
+      {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      }
+    ),
+  listUsers: () => request<UIUser[]>("/api/v1/auth/users"),
+  createUser: (payload: { username: string; password: string; role: "admin" | "users" }) =>
+    request<UIUser>("/api/v1/auth/users", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateUser: (
+    id: string,
+    payload: { username?: string; password?: string; role?: "admin" | "users"; is_active?: boolean }
+  ) =>
+    request<UIUser>(`/api/v1/auth/users/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  deleteUser: (id: string) =>
+    request<{ status: string }>(`/api/v1/auth/users/${id}`, { method: "DELETE" }),
   health: () => request<HealthData>("/api/v1/health"),
 
   stats: () =>

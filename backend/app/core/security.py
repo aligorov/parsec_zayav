@@ -14,11 +14,12 @@ ALGORITHM = "HS256"
 UI_COOKIE_NAME = "gk_session"
 
 
-def create_ui_token(username: str) -> str:
+def create_ui_token(username: str, role: str = "admin") -> str:
     cfg = get_config()
     now = datetime.now(UTC)
     payload = {
         "sub": username,
+        "role": role,
         "iat": int(now.timestamp()),
         "exp": int((now + timedelta(minutes=cfg.security.token_ttl_minutes)).timestamp()),
         "scope": "ui_admin",
@@ -26,7 +27,7 @@ def create_ui_token(username: str) -> str:
     return jwt.encode(payload, cfg.secrets.ui_secret_key, algorithm=ALGORITHM)
 
 
-def verify_ui_token(token: str) -> str:
+def verify_ui_token_with_role(token: str) -> tuple[str, str]:
     cfg = get_config()
     try:
         payload = jwt.decode(token, cfg.secrets.ui_secret_key, algorithms=[ALGORITHM])
@@ -40,7 +41,13 @@ def verify_ui_token(token: str) -> str:
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid token scope",
         )
-    return str(payload["sub"])
+    role = str(payload.get("role") or "admin")
+    return str(payload["sub"]), role
+
+
+def verify_ui_token(token: str) -> str:
+    username, _role = verify_ui_token_with_role(token)
+    return username
 
 
 def verify_ui_credentials(username: str, password: str) -> bool:

@@ -12,7 +12,7 @@ import {
 } from "lucide-react";
 import { AddressCacheEntry, RcAliasItem, api } from "../api/client";
 
-export const AddressesPage: React.FC = () => {
+export const AddressesPage: React.FC<{ readOnly?: boolean }> = ({ readOnly = false }) => {
   const [activeTab, setActiveTab] = useState<"cache" | "rc">("cache");
   const [testInput, setTestInput] = useState(
     "125009, г. Москва, ул. Тверская, д. 7, корп. 1, Иванов Петр +7-916-555-12-34 (вход со двора)"
@@ -170,30 +170,32 @@ export const AddressesPage: React.FC = () => {
         </div>
       </div>
 
-      {/* Live Tester */}
-      <form onSubmit={(e) => runTest(e)} className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
-        <div className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
-          <FlaskConical className="w-4 h-4 text-sky-400" /> Песочница адресного конвейера
-        </div>
-        <div className="flex gap-2">
-          <input
-            value={testInput}
-            onChange={(e) => setTestInput(e.target.value)}
-            className="flex-1 px-3 py-2 text-xs rounded-lg bg-slate-950 border border-slate-700 text-slate-100"
-          />
-          <button
-            type="submit"
-            className="px-4 py-2 text-xs font-medium rounded-lg bg-sky-600 hover:bg-sky-500 text-white cursor-pointer"
-          >
-            Проверить
-          </button>
-        </div>
-        {testResult && (
-          <pre className="text-xs text-emerald-300 bg-slate-950 p-3 rounded-lg border border-slate-800 overflow-auto max-h-72">
-            {JSON.stringify(testResult, null, 2)}
-          </pre>
-        )}
-      </form>
+      {/* Live Tester (admin only, т.к. POST /addresses/test) */}
+      {!readOnly && (
+        <form onSubmit={(e) => runTest(e)} className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
+          <div className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
+            <FlaskConical className="w-4 h-4 text-sky-400" /> Песочница адресного конвейера
+          </div>
+          <div className="flex gap-2">
+            <input
+              value={testInput}
+              onChange={(e) => setTestInput(e.target.value)}
+              className="flex-1 px-3 py-2 text-xs rounded-lg bg-slate-950 border border-slate-700 text-slate-100"
+            />
+            <button
+              type="submit"
+              className="px-4 py-2 text-xs font-medium rounded-lg bg-sky-600 hover:bg-sky-500 text-white cursor-pointer"
+            >
+              Проверить
+            </button>
+          </div>
+          {testResult && (
+            <pre className="text-xs text-emerald-300 bg-slate-950 p-3 rounded-lg border border-slate-800 overflow-auto max-h-72">
+              {JSON.stringify(testResult, null, 2)}
+            </pre>
+          )}
+        </form>
+      )}
 
       {activeTab === "cache" ? (
         /* Cache table */
@@ -245,15 +247,17 @@ export const AddressesPage: React.FC = () => {
                     </td>
                     <td className="py-2 pr-3 text-slate-300">{c.hit_count}</td>
                     <td className="py-2 text-right">
-                      <button
-                        onClick={async () => {
-                          await api.deleteCache(c.id);
-                          loadCache();
-                        }}
-                        className="p-1 text-slate-500 hover:text-rose-400 cursor-pointer"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                      {!readOnly && (
+                        <button
+                          onClick={async () => {
+                            await api.deleteCache(c.id);
+                            loadCache();
+                          }}
+                          className="p-1 text-slate-500 hover:text-rose-400 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                     </td>
                   </tr>
                 ))}
@@ -270,10 +274,11 @@ export const AddressesPage: React.FC = () => {
             </div>
           )}
 
-          <form
-            onSubmit={handleSaveAliasForm}
-            className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3"
-          >
+          {!readOnly && (
+            <form
+              onSubmit={handleSaveAliasForm}
+              className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3"
+            >
             <div className="flex items-center justify-between gap-2">
               <div className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
                 <Plus className="w-4 h-4 text-emerald-400" />
@@ -336,20 +341,23 @@ export const AddressesPage: React.FC = () => {
               </button>
             </div>
           </form>
+          )}
 
           <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
             <div className="flex items-center justify-between gap-3">
               <div className="text-xs font-semibold text-slate-200">
                 Активный словарь алиасов РЦ ({rcAliases.length})
               </div>
-              <button
-                type="button"
-                onClick={handleResetDefaults}
-                disabled={rcSaving}
-                className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 text-xs inline-flex items-center gap-1.5 cursor-pointer"
-              >
-                <RotateCcw className="w-3.5 h-3.5" /> Сбросить к стандартным
-              </button>
+              {!readOnly && (
+                <button
+                  type="button"
+                  onClick={handleResetDefaults}
+                  disabled={rcSaving}
+                  className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 text-xs inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" /> Сбросить к стандартным
+                </button>
+              )}
             </div>
 
             <div className="overflow-x-auto">
@@ -370,8 +378,9 @@ export const AddressesPage: React.FC = () => {
                         <input
                           type="checkbox"
                           checked={item.enabled}
+                          disabled={readOnly}
                           onChange={() => toggleAlias(item)}
-                          className="cursor-pointer"
+                          className="cursor-pointer disabled:cursor-not-allowed"
                         />
                       </td>
                       <td className="py-2.5 pr-3 font-medium text-slate-100 whitespace-nowrap">
@@ -382,32 +391,34 @@ export const AddressesPage: React.FC = () => {
                       </td>
                       <td className="py-2.5 pr-3 text-slate-200">{item.canonical_address}</td>
                       <td className="py-2.5 text-right whitespace-nowrap">
-                        <div className="inline-flex items-center gap-1">
-                          <button
-                            type="button"
-                            title="Проверить в песочнице"
-                            onClick={() => runTest(undefined, item.label)}
-                            className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-sky-300 text-[11px] cursor-pointer"
-                          >
-                            Тест
-                          </button>
-                          <button
-                            type="button"
-                            title="Редактировать"
-                            onClick={() => startEdit(item)}
-                            className="p-1 text-slate-400 hover:text-amber-300 cursor-pointer"
-                          >
-                            <Pencil className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            title="Удалить"
-                            onClick={() => deleteAlias(item)}
-                            className="p-1 text-slate-500 hover:text-rose-400 cursor-pointer"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
+                        {!readOnly && (
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              title="Проверить в песочнице"
+                              onClick={() => runTest(undefined, item.label)}
+                              className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-sky-300 text-[11px] cursor-pointer"
+                            >
+                              Тест
+                            </button>
+                            <button
+                              type="button"
+                              title="Редактировать"
+                              onClick={() => startEdit(item)}
+                              className="p-1 text-slate-400 hover:text-amber-300 cursor-pointer"
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              title="Удалить"
+                              onClick={() => deleteAlias(item)}
+                              className="p-1 text-slate-500 hover:text-rose-400 cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        )}
                       </td>
                     </tr>
                   ))}

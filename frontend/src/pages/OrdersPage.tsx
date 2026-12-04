@@ -14,7 +14,7 @@ const TABS = [
   { id: "rejected", label: "Отклонены" },
 ];
 
-export const OrdersPage: React.FC = () => {
+export const OrdersPage: React.FC<{ readOnly?: boolean }> = ({ readOnly = false }) => {
   const [statusFilter, setStatusFilter] = useState("");
   const [query, setQuery] = useState("");
   const [innFilter, setInnFilter] = useState("");
@@ -140,14 +140,16 @@ export const OrdersPage: React.FC = () => {
           >
             <FileSpreadsheet className="w-4 h-4" /> Выгрузить эталон .XLSX
           </a>
-          <button
-            onClick={() => fileRef.current?.click()}
-            disabled={uploading}
-            className="px-3.5 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
-          >
-            <Upload className="w-4 h-4" />
-            {uploading ? "Загрузка..." : "Загрузить заявку (.xls/.xlsx/.docx/.pdf)"}
-          </button>
+          {!readOnly && (
+            <button
+              onClick={() => fileRef.current?.click()}
+              disabled={uploading}
+              className="px-3.5 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <Upload className="w-4 h-4" />
+              {uploading ? "Загрузка..." : "Загрузить заявку (.xls/.xlsx/.docx/.pdf)"}
+            </button>
+          )}
           <button
             onClick={() => load()}
             className="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs inline-flex items-center gap-1.5 cursor-pointer"
@@ -175,16 +177,18 @@ export const OrdersPage: React.FC = () => {
               {((stats.quarantine[0].last_error || "").split("\n")[0] || "").slice(0, 180)})
             </span>
           </div>
-          <button
-            onClick={async () => {
-              const res = await api.retryQuarantine();
-              setNotice(`Повторно поставлено в очередь: ${res.retried_jobs}`);
-              setTimeout(() => load(), 1000);
-            }}
-            className="px-2.5 py-1 rounded bg-rose-600/30 hover:bg-rose-600/50 border border-rose-500/40 text-rose-100 text-[11px] shrink-0 cursor-pointer"
-          >
-            Повторить разбор
-          </button>
+          {!readOnly && (
+            <button
+              onClick={async () => {
+                const res = await api.retryQuarantine();
+                setNotice(`Повторно поставлено в очередь: ${res.retried_jobs}`);
+                setTimeout(() => load(), 1000);
+              }}
+              className="px-2.5 py-1 rounded bg-rose-600/30 hover:bg-rose-600/50 border border-rose-500/40 text-rose-100 text-[11px] shrink-0 cursor-pointer"
+            >
+              Повторить разбор
+            </button>
+          )}
         </div>
       )}
 
@@ -554,6 +558,7 @@ export const OrdersPage: React.FC = () => {
       {selectedOrderId && (
         <SplitReviewModal
           orderId={selectedOrderId}
+          readOnly={readOnly}
           onClose={() => setSelectedOrderId(null)}
           onSaved={() => load()}
         />

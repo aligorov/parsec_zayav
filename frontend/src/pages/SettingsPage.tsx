@@ -1,10 +1,27 @@
 import React, { useEffect, useState } from "react";
-import { CheckCircle2, Clock, Copy, KeyRound, Mail, Plus, Save, ShieldAlert, Trash2 } from "lucide-react";
-import { AllSettings, ApiToken, api } from "../api/client";
+import { CheckCircle2, Clock, Copy, KeyRound, Mail, Pencil, Plus, Save, ShieldAlert, Trash2, Users, X } from "lucide-react";
+import { AllSettings, ApiToken, UIUser, api } from "../api/client";
 
-export const SettingsPage: React.FC = () => {
+interface SettingsPageProps {
+  currentUsername?: string;
+  onUsernameChanged?: (newUsername: string) => void;
+}
+
+export const SettingsPage: React.FC<SettingsPageProps> = ({ currentUsername = "admin", onUsernameChanged }) => {
   const [settings, setSettings] = useState<AllSettings | null>(null);
   const [tokens, setTokens] = useState<ApiToken[]>([]);
+  const [users, setUsers] = useState<UIUser[]>([]);
+  const [credCurrentPass, setCredCurrentPass] = useState("");
+  const [credNewUsername, setCredNewUsername] = useState(currentUsername);
+  const [credNewPass, setCredNewPass] = useState("");
+  const [authNotice, setAuthNotice] = useState<{ ok: boolean; text: string } | null>(null);
+  const [newUserLogin, setNewUserLogin] = useState("");
+  const [newUserPass, setNewUserPass] = useState("");
+  const [newUserRole, setNewUserRole] = useState<"users" | "admin">("users");
+  const [editingUserId, setEditingUserId] = useState<string | null>(null);
+  const [editUserLogin, setEditUserLogin] = useState("");
+  const [editUserPass, setEditUserPass] = useState("");
+  const [editUserRole, setEditUserRole] = useState<"users" | "admin">("users");
   const [tokenName, setTokenName] = useState("1С Основная");
   const [tokenScope, setTokenScope] = useState("all");
   const [tokenExpiresDays, setTokenExpiresDays] = useState<string>("");
@@ -28,13 +45,27 @@ export const SettingsPage: React.FC = () => {
   const [cleanupMsg, setCleanupMsg] = useState<string | null>(null);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
 
+  const loadUsers = async () => {
+    try {
+      const list = await api.listUsers();
+      setUsers(list);
+    } catch {
+      /* ignore */
+    }
+  };
+
   useEffect(() => {
-    Promise.all([api.getSettings(), api.listTokens()]).then(([s, tks]) => {
+    Promise.all([api.getSettings(), api.listTokens(), api.listUsers()]).then(([s, tks, usrs]) => {
       setSettings(s);
       setAllowedSendersText((s.imap.allowed_senders || []).join(", "));
       setTokens(tks);
+      setUsers(usrs);
     });
   }, []);
+
+  useEffect(() => {
+    setCredNewUsername(currentUsername);
+  }, [currentUsername]);
 
   if (!settings) {
     return <div className="text-sm text-slate-400">Загрузка настроек...</div>;
@@ -59,6 +90,316 @@ export const SettingsPage: React.FC = () => {
           {savedMsg}
         </div>
       )}
+
+      {/* Users & Credentials management */}
+      <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
+              <Users className="w-4 h-4 text-sky-400" /> Учётные записи Web UI, смена логина/пароля и права доступа
+            </div>
+            <div className="text-[11px] text-slate-400 mt-0.5">
+              Роль <span className="font-mono text-amber-300">users</span> даёт доступ <strong>только на просмотр</strong> и экспорт (без редактирования, загрузки и настроек).
+            </div>
+          </div>
+        </div>
+
+        {authNotice && (
+          <div
+            className={`px-3 py-2 rounded-lg text-xs border ${
+              authNotice.ok
+                ? "bg-emerald-500/15 border-emerald-500/30 text-emerald-300"
+                : "bg-rose-500/15 border-rose-500/30 text-rose-300"
+            }`}
+          >
+            {authNotice.text}
+          </div>
+        )}
+
+        {/* Change own credentials */}
+        <form
+          onSubmit={async (e) => {
+            e.preventDefault();
+            setAuthNotice(null);
+            try {
+              const res = await api.changeOwnCredentials({
+                current_password: credCurrentPass,
+                new_username: credNewUsername.trim(),
+                new_password: credNewPass,
+              });
+              setCredCurrentPass("");
+              setCredNewPass("");
+              if (onUsernameChanged && res.username) {
+                onUsernameChanged(res.username);
+              }
+              await loadUsers();
+              setAuthNotice({ ok: true, text: `Логин/пароль для «${res.username}» обновлены, сессия продлена.` });
+            } catch (err) {
+              setAuthNotice({ ok: false, text: (err as Error).message });
+            }
+          }}
+          className="bg-slate-950/60 border border-slate-800 rounded-lg p-3 space-y-2.5"
+        >
+          <div className="text-[11px] font-medium text-slate-300">
+            Смена логина и/или пароля текущего администратора (<span className="font-mono text-sky-300">{currentUsername}</span>)
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-4 gap-2 items-end">
+            <div>
+              <label className="text-[11px] text-slate-400">Текущий пароль *</label>
+              <input
+                type="password"
+                required
+                value={credCurrentPass}
+                onChange={(e) => setCredCurrentPass(e.target.value)}
+                placeholder="••••••••"
+                className="w-full mt-0.5 px-2.5 py-1.5 text-xs rounded-lg bg-slate-900 border border-slate-700 text-slate-100"
+              />
+            </div>
+            <div>
+              <label className="text-[11px] text-slate-400">Новый логин</label>
+              <input
+                value={credNewUsername}
+                onChange={(e) => setCredNewUsername(e.target.value)}
+                placeholder="admin"
+                className="w-full mt-0.5 px-2.5 py-1.5 text-xs rounded-lg bg-slate-900 border border-slate-700 text-slate-100"
+              />
+            </div>
+            <div>
+              <label className="text-[11px] text-slate-400">Новый пароль (опц.)</label>
+              <input
+                type="password"
+                value={credNewPass}
+                onChange={(e) => setCredNewPass(e.target.value)}
+                placeholder="Оставьте пустым, если не меняете"
+                className="w-full mt-0.5 px-2.5 py-1.5 text-xs rounded-lg bg-slate-900 border border-slate-700 text-slate-100"
+              />
+            </div>
+            <button
+              type="submit"
+              className="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              <Save className="w-3.5 h-3.5" /> Сменить логин/пароль
+            </button>
+          </div>
+        </form>
+
+        {/* Create new user */}
+        <form
+          onSubmit={async (e) => {
+            e.preventDefault();
+            setAuthNotice(null);
+            try {
+              const created = await api.createUser({
+                username: newUserLogin.trim(),
+                password: newUserPass,
+                role: newUserRole,
+              });
+              setNewUserLogin("");
+              setNewUserPass("");
+              setNewUserRole("users");
+              await loadUsers();
+              setAuthNotice({ ok: true, text: `Пользователь «${created.username}» (${created.role}) создан.` });
+            } catch (err) {
+              setAuthNotice({ ok: false, text: (err as Error).message });
+            }
+          }}
+          className="grid grid-cols-1 md:grid-cols-4 gap-2 items-end"
+        >
+          <div>
+            <label className="text-[11px] text-slate-400">Новый пользователь (логин)</label>
+            <input
+              required
+              value={newUserLogin}
+              onChange={(e) => setNewUserLogin(e.target.value)}
+              placeholder="viewer1"
+              className="w-full mt-0.5 px-2.5 py-1.5 text-xs rounded-lg bg-slate-950 border border-slate-700 text-slate-100"
+            />
+          </div>
+          <div>
+            <label className="text-[11px] text-slate-400">Пароль (от 4 симв.)</label>
+            <input
+              type="password"
+              required
+              minLength={4}
+              value={newUserPass}
+              onChange={(e) => setNewUserPass(e.target.value)}
+              placeholder="••••••••"
+              className="w-full mt-0.5 px-2.5 py-1.5 text-xs rounded-lg bg-slate-950 border border-slate-700 text-slate-100"
+            />
+          </div>
+          <div>
+            <label className="text-[11px] text-slate-400">Роль</label>
+            <select
+              value={newUserRole}
+              onChange={(e) => setNewUserRole(e.target.value as "users" | "admin")}
+              className="w-full mt-0.5 px-2.5 py-1.5 text-xs rounded-lg bg-slate-950 border border-slate-700 text-slate-100"
+            >
+              <option value="users">users — только просмотр</option>
+              <option value="admin">admin — полный доступ</option>
+            </select>
+          </div>
+          <button
+            type="submit"
+            className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5" /> Добавить пользователя
+          </button>
+        </form>
+
+        {/* Users table */}
+        <div className="overflow-x-auto">
+          <table className="w-full text-xs text-left">
+            <thead className="text-slate-400 border-b border-slate-800">
+              <tr>
+                <th className="py-2 pr-3">Логин</th>
+                <th className="py-2 pr-3">Роль</th>
+                <th className="py-2 pr-3">Статус</th>
+                <th className="py-2 text-right">Действия</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-800/70">
+              {users.map((u) => {
+                const isEditing = editingUserId === u.id;
+                return (
+                  <tr key={u.id}>
+                    <td className="py-2 pr-3">
+                      {isEditing ? (
+                        <div className="flex flex-wrap gap-1.5">
+                          <input
+                            value={editUserLogin}
+                            onChange={(e) => setEditUserLogin(e.target.value)}
+                            className="px-2 py-1 text-xs rounded bg-slate-950 border border-slate-700 text-slate-100 w-32"
+                          />
+                          <input
+                            type="password"
+                            value={editUserPass}
+                            onChange={(e) => setEditUserPass(e.target.value)}
+                            placeholder="Новый пароль (опц.)"
+                            className="px-2 py-1 text-xs rounded bg-slate-950 border border-slate-700 text-slate-100 w-40"
+                          />
+                        </div>
+                      ) : (
+                        <span className="font-mono text-slate-100">{u.username}</span>
+                      )}
+                    </td>
+                    <td className="py-2 pr-3">
+                      {isEditing ? (
+                        <select
+                          value={editUserRole}
+                          onChange={(e) => setEditUserRole(e.target.value as "users" | "admin")}
+                          className="px-2 py-1 text-xs rounded bg-slate-950 border border-slate-700 text-slate-100"
+                        >
+                          <option value="users">users (только просмотр)</option>
+                          <option value="admin">admin (полный доступ)</option>
+                        </select>
+                      ) : (
+                        <span
+                          className={`px-2 py-0.5 rounded text-[11px] font-mono border ${
+                            u.role === "admin"
+                              ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
+                              : "bg-amber-500/15 text-amber-300 border-amber-500/30"
+                          }`}
+                        >
+                          {u.role === "admin" ? "admin" : "users (только просмотр)"}
+                        </span>
+                      )}
+                    </td>
+                    <td className="py-2 pr-3">
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          setAuthNotice(null);
+                          try {
+                            await api.updateUser(u.id, { is_active: !u.is_active });
+                            await loadUsers();
+                          } catch (err) {
+                            setAuthNotice({ ok: false, text: (err as Error).message });
+                          }
+                        }}
+                        className={`text-[11px] cursor-pointer ${
+                          u.is_active ? "text-emerald-400" : "text-slate-500 line-through"
+                        }`}
+                      >
+                        {u.is_active ? "Активен" : "Отключён"}
+                      </button>
+                    </td>
+                    <td className="py-2 text-right whitespace-nowrap">
+                      {isEditing ? (
+                        <div className="inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              setAuthNotice(null);
+                              try {
+                                const updated = await api.updateUser(u.id, {
+                                  username: editUserLogin.trim(),
+                                  password: editUserPass || undefined,
+                                  role: editUserRole,
+                                });
+                                setEditingUserId(null);
+                                if (u.username === currentUsername && onUsernameChanged) {
+                                  onUsernameChanged(updated.username);
+                                }
+                                await loadUsers();
+                                setAuthNotice({ ok: true, text: `Пользователь «${updated.username}» обновлён.` });
+                              } catch (err) {
+                                setAuthNotice({ ok: false, text: (err as Error).message });
+                              }
+                            }}
+                            className="px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] cursor-pointer"
+                          >
+                            Сохранить
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEditingUserId(null)}
+                            className="p-1 text-slate-400 hover:text-slate-200 cursor-pointer"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            title="Изменить логин / пароль / роль"
+                            onClick={() => {
+                              setEditingUserId(u.id);
+                              setEditUserLogin(u.username);
+                              setEditUserPass("");
+                              setEditUserRole(u.role);
+                            }}
+                            className="p-1 text-slate-400 hover:text-amber-300 cursor-pointer"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            title="Удалить пользователя"
+                            onClick={async () => {
+                              setAuthNotice(null);
+                              try {
+                                await api.deleteUser(u.id);
+                                await loadUsers();
+                                setAuthNotice({ ok: true, text: `Пользователь «${u.username}» удалён.` });
+                              } catch (err) {
+                                setAuthNotice({ ok: false, text: (err as Error).message });
+                              }
+                            }}
+                            className="p-1 text-slate-500 hover:text-rose-400 cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </div>
 
       {/* Docker Secrets status */}
       <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-2">

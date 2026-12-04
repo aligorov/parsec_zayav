@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.dependencies import get_current_ui_user
+from app.api.dependencies import require_admin_user
 from app.core.config import get_config
 from app.core.database import get_db
 from app.core.security import generate_api_token
@@ -39,7 +39,7 @@ from app.services.settings_service import (
 router = APIRouter(
     prefix="/settings",
     tags=["Настройки"],
-    dependencies=[Depends(get_current_ui_user)],
+    dependencies=[Depends(require_admin_user)],
 )
 
 

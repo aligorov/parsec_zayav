@@ -2,7 +2,7 @@ import React, { useEffect, useState } from "react";
 import { Plus, Trash2 } from "lucide-react";
 import { ParsingProfile, api } from "../api/client";
 
-export const ProfilesPage: React.FC = () => {
+export const ProfilesPage: React.FC<{ readOnly?: boolean }> = ({ readOnly = false }) => {
   const [profiles, setProfiles] = useState<ParsingProfile[]>([]);
   const [name, setName] = useState("");
   const [domain, setDomain] = useState("");
@@ -41,7 +41,8 @@ export const ProfilesPage: React.FC = () => {
         </p>
       </div>
 
-      <form onSubmit={handleCreate} className="bg-slate-900 border border-slate-800 rounded-xl p-4 grid grid-cols-1 md:grid-cols-4 gap-3 items-end">
+      {!readOnly && (
+        <form onSubmit={handleCreate} className="bg-slate-900 border border-slate-800 rounded-xl p-4 grid grid-cols-1 md:grid-cols-4 gap-3 items-end">
         <div>
           <label className="text-[11px] text-slate-400">Название шаблона</label>
           <input
@@ -88,6 +89,7 @@ export const ProfilesPage: React.FC = () => {
           </div>
         </div>
       </form>
+      )}
 
       <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden">
         <table className="w-full text-xs text-left">
@@ -115,15 +117,17 @@ export const ProfilesPage: React.FC = () => {
                   <td className="px-3 py-2.5 font-mono text-slate-400">{p.header_hash.slice(0, 16)}...</td>
                   <td className="px-3 py-2.5 font-mono text-sky-300">{JSON.stringify(p.column_map)}</td>
                   <td className="px-3 py-2.5 text-right">
-                    <button
-                      onClick={async () => {
-                        await api.deleteProfile(p.id);
-                        load();
-                      }}
-                      className="p-1 text-slate-500 hover:text-rose-400 cursor-pointer"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+                    {!readOnly && (
+                      <button
+                        onClick={async () => {
+                          await api.deleteProfile(p.id);
+                          load();
+                        }}
+                        className="p-1 text-slate-500 hover:text-rose-400 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
                   </td>
                 </tr>
               ))
