@@ -48,7 +48,6 @@ HEADER_KEYWORDS = (
     "объект",
     "пункт",
     "доставк",
-    "ул.",
     "улиц",
     "город",
     "индекс",
@@ -119,9 +118,21 @@ def _looks_like_number(val: str) -> bool:
     return bool(re.fullmatch(r"-?\d+(?:\.\d+)?", norm))
 
 
+_KV_VALUE_DATA_RE = re.compile(
+    r"\b\d{2}\.\d{2}\.\d{2,4}\b"
+    r"|\b(?:р-он|р-н|мкр\.?|ул\.|пр-т|шоссе|обл\.|область)\s+[А-ЯЁа-яё]"
+    r"|\b(?:ооо|пао|зао|оао|ао|ип)\s+[«\"'А-ЯЁ]"
+    r"|\b\d{6}\b",
+    re.IGNORECASE,
+)
+
+
 def _score_header_row(row: list[str]) -> float:
     non_empty = [c for c in row if c]
     if len(non_empty) < 2:
+        return 0.0
+    # Анкетная строка вида ["Адрес погрузки", "р-он Домодедово, ...", "ул.", "Станционная 10"] — это данные KV, а не шапка
+    if any(_KV_VALUE_DATA_RE.search(c) for c in non_empty[1:]):
         return 0.0
     hits = 0
     num_count = 0
@@ -188,6 +199,17 @@ def _is_subheader_row(
             for j in range(i + 1, len(header_row))
             if header_row[i]
         )
+
+    # Случай 3: разреженный подзаголовок 2-го/3-го уровня 1С (первая колонка пуста, справа единицы измерения или уточняющие заголовки)
+    _UNIT_SUBLABELS = {"кг", "т", "тн", "м3", "м³", "шт", "шт.", "руб", "руб.", "пал", "пал.", "плт", "плт."}
+    if (
+        numeric_cells == 0
+        and not candidate[0]
+        and len(non_empty) <= max(3, len(header_row) // 2)
+        and all(len(c) <= 25 for c in non_empty)
+        and (kw_hits >= 1 or all(c.lower().strip() in _UNIT_SUBLABELS for c in non_empty))
+    ):
+        return True
     return False
 
 
@@ -267,15 +289,22 @@ def build_parsed_sheet(
 
     header_depth = 1
     combined_headers = list(grid[best_idx])
-    if best_idx + 1 < len(grid) and _is_subheader_row(
-        grid[best_idx], grid[best_idx + 1], merged, best_idx
+    while (
+        header_depth < 3
+        and best_idx + header_depth < len(grid)
+        and _is_subheader_row(
+            grid[best_idx + header_depth - 1],
+            grid[best_idx + header_depth],
+            merged,
+            best_idx + header_depth - 1,
+        )
     ):
-        header_depth = 2
-        sub_row = grid[best_idx + 1]
+        sub_row = grid[best_idx + header_depth]
         combined_headers = [
-            f"{p} | {s}" if (p and s and p != s) else (s or p)
+            f"{p} | {s}" if (p and s and s not in p) else (s or p)
             for p, s in zip(combined_headers, sub_row)
         ]
+        header_depth += 1
 
     data_start = best_idx + header_depth
     if data_start < len(grid):

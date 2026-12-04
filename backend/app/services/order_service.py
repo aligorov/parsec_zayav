@@ -44,6 +44,72 @@ async def next_sync_seq(db: AsyncSession) -> int:
     return int(res.scalar_one())
 
 
+_PUBLIC_EMAIL_DOMAINS = {
+    "mail.ru",
+    "bk.ru",
+    "list.ru",
+    "inbox.ru",
+    "internet.ru",
+    "yandex.ru",
+    "ya.ru",
+    "gmail.com",
+    "rambler.ru",
+    "outlook.com",
+    "hotmail.com",
+    "icloud.com",
+    "grando.pro",
+    "grando-logistik.ru",
+}
+
+
+async def _lookup_sender_defaults(
+    db: AsyncSession, sender_email: str | None
+) -> tuple[str | None, str | None]:
+    """Ищет ИНН и адрес склада погрузки из предыдущих подтверждённых/готовых заявок того же отправителя."""
+    if not sender_email or "@" not in sender_email:
+        return None, None
+    sender_low = sender_email.lower().strip()
+    domain = sender_low.split("@")[-1]
+
+    # 1. Сначала ищем по точному email отправителя
+    exact_rows = (
+        await db.execute(
+            select(Order.counterparty_inn, Order.origin_raw_address)
+            .where(
+                Order.sender_email == sender_low,
+                Order.status.in_(("ready_for_1c", "synced_to_1c")),
+                Order.is_duplicate.is_(False),
+            )
+            .order_by(Order.sync_seq.desc())
+            .limit(10)
+        )
+    ).all()
+
+    default_inn = next((r[0] for r in exact_rows if r[0]), None)
+    default_origin = next((r[1] for r in exact_rows if r[1]), None)
+
+    # 2. Если не нашли и домен корпоративный (не публичный и не внутренний) — ищем по домену
+    if (not default_inn or not default_origin) and domain and domain not in _PUBLIC_EMAIL_DOMAINS:
+        dom_rows = (
+            await db.execute(
+                select(Order.counterparty_inn, Order.origin_raw_address)
+                .where(
+                    Order.sender_email.ilike(f"%@{domain}"),
+                    Order.status.in_(("ready_for_1c", "synced_to_1c")),
+                    Order.is_duplicate.is_(False),
+                )
+                .order_by(Order.sync_seq.desc())
+                .limit(10)
+            )
+        ).all()
+        if not default_inn:
+            default_inn = next((r[0] for r in dom_rows if r[0]), None)
+        if not default_origin:
+            default_origin = next((r[1] for r in dom_rows if r[1]), None)
+
+    return default_inn, default_origin
+
+
 async def _find_matching_profile(
     db: AsyncSession, header_hash: str, sender_email: str | None
 ) -> ParsingProfile | None:
@@ -151,24 +217,54 @@ async def process_attachment_to_order(
         doc,
         email_subject=email.subject if email else None,
         email_body_text=email.body_text if email else None,
+        filename=attachment.filename,
     )
     sender_email = email.sender_email if email else None
     profile = await _find_matching_profile(db, initial_payload.header_hash, sender_email)
-    if profile:
+    if profile and not initial_payload.non_order_reason:
         payload = build_order_payload(
             doc,
             saved_column_map=profile.column_map,
             email_subject=email.subject if email else None,
             email_body_text=email.body_text if email else None,
+            filename=attachment.filename,
         )
     else:
         payload = initial_payload
+
+    non_order_rejected = bool(payload.non_order_reason)
+
+    # Автодополнение ИНН и адреса погрузки по истории подтверждённых заявок того же отправителя
+    sender_autofill_warnings: list[str] = []
+    if not non_order_rejected and sender_email and payload.items:
+        need_inn = not payload.counterparty_inn or any(not it.customer_inn for it in payload.items)
+        need_origin = not payload.origin_raw_address or any(not it.origin_raw_address for it in payload.items)
+        if need_inn or need_origin:
+            def_inn, def_origin = await _lookup_sender_defaults(db, sender_email)
+            if def_inn and need_inn:
+                if not payload.counterparty_inn:
+                    payload.counterparty_inn = def_inn
+                for it in payload.items:
+                    if not it.customer_inn:
+                        it.customer_inn = def_inn
+                sender_autofill_warnings.append(
+                    f"ИНН заказчика ({def_inn}) подставлен по профилю отправителя"
+                )
+            if def_origin and need_origin:
+                if not payload.origin_raw_address:
+                    payload.origin_raw_address = def_origin
+                for it in payload.items:
+                    if not it.origin_raw_address:
+                        it.origin_raw_address = def_origin
+                sender_autofill_warnings.append(
+                    "Адрес погрузки подставлен по профилю отправителя"
+                )
 
     min_order_date_raw = str(ocr_cfg.get("min_order_date", "01.12.2026") or "").strip()
     cutoff_date = parse_ru_date(min_order_date_raw)
     date_warnings: list[str] = []
     date_rejected_all = False
-    if cutoff_date is not None:
+    if cutoff_date is not None and not non_order_rejected:
         cutoff_label = cutoff_date.strftime("%d.%m.%Y")
         orig_items_count = len(payload.items)
         if orig_items_count > 0:
@@ -223,7 +319,7 @@ async def process_attachment_to_order(
     any_item_needs_review = False
     overflow_warnings: list[str] = []
 
-    if date_rejected_all:
+    if date_rejected_all or non_order_rejected:
         doc_origin_res = None
         doc_dest_res = None
     else:
@@ -296,15 +392,39 @@ async def process_attachment_to_order(
 
     addr_cfg = await get_setting_group(db, "address")
     auto_send_to_1c = bool(addr_cfg.get("auto_send_to_1c", False))
+    gate_warnings: list[str] = []
 
-    if date_rejected_all:
+    if date_rejected_all or non_order_rejected:
         order_status = "rejected"
     else:
+        # Если шапочные адреса пусты, но в строках они есть — подтягиваем первый адрес в карточку документа
+        if not doc_origin_res:
+            first_orig_raw = next((oi.origin_raw_address for oi in resolved_items if oi.origin_raw_address), None)
+            if first_orig_raw:
+                doc_origin_res = await _resolve_memo(first_orig_raw)
+                payload.origin_raw_address = first_orig_raw
+        if not doc_dest_res:
+            first_dest_raw = next((oi.raw_address for oi in resolved_items if oi.raw_address), None)
+            if first_dest_raw:
+                doc_dest_res = await _resolve_memo(first_dest_raw)
+                payload.raw_address = first_dest_raw
+
+        has_any_address = bool(
+            doc_origin_res
+            or doc_dest_res
+            or any(oi.raw_address or oi.origin_raw_address for oi in resolved_items)
+        )
         doc_origin_needs_review = bool(doc_origin_res and doc_origin_res.needs_review)
         doc_dest_needs_review = bool(doc_dest_res and doc_dest_res.needs_review) or (not doc_dest_res and not doc_origin_res)
         needs_review = doc_origin_needs_review or doc_dest_needs_review or any_item_needs_review or len(resolved_items) == 0
         if auto_send_to_1c and len(resolved_items) > 0:
-            needs_review = False
+            if has_any_address:
+                needs_review = False
+            else:
+                needs_review = True
+                gate_warnings.append(
+                    "Автовыгрузка в 1С заблокирована: не распознан ни один адрес погрузки/разгрузки"
+                )
         order_status = "needs_review" if needs_review else "ready_for_1c"
 
     order: Order | None = None
@@ -374,7 +494,7 @@ async def process_attachment_to_order(
     order.bsp_address = doc_dest_res.bsp_address if doc_dest_res else {}
 
     all_warnings = list(payload.warnings)
-    for w in (*date_warnings, *overflow_warnings):
+    for w in (*sender_autofill_warnings, *date_warnings, *overflow_warnings, *gate_warnings):
         if w not in all_warnings:
             all_warnings.append(w)
     for label, res_obj in (("Отправление", doc_origin_res), ("Разгрузка", doc_dest_res)):

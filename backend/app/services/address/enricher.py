@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from app.services.address.preprocessor import preprocess_address
+from app.services.address.rc_aliases import resolve_rc_alias
 
 # Карта известных городов/посёлков и их родительских регионов/типов для автодополнения
 LOCALITY_PARENT_MAP: dict[str, tuple[str, str]] = {
@@ -149,7 +150,13 @@ FACILITY_MARKER_RE = re.compile(
 )
 
 CITY_INDICATOR_RE = re.compile(
-    r"(?<![а-яё])(?:г\.|город|пгт|дп|дачный\s+пос[её]лок|нп|насел[её]нный\s+пункт|г\.?\s*п\.|р\.?\s*п\.|с\.?\s*п\.|пос\.|поселок|посёлок|п\.\s*[а-яё]|дер\.|деревня|д\.\s*[а-яё]|село|с\.\s*[а-яё]|станица|ст-ца|хутор|х\.\s*[а-яё]|москва|санкт[-\s]?петербург|шушары|долгопрудный|солнечногорск|харовск|мытищи|подольск|химки|мурино|кудрово)(?![а-яё])",
+    r"(?<![а-яё])(?:г\.|город|пгт|дп|дачный\s+пос[её]лок|нп|насел[её]нный\s+пункт|г\.?\s*п\.|р\.?\s*п\.|с\.?\s*п\.|пос\.|поселок|посёлок|п\.\s*[а-яё]|дер\.|деревня|д\.\s*[а-яё]|село|с\.\s*[а-яё]|станица|ст-ца|хутор|х\.\s*[а-яё]|москва|санкт[-\s]?петербург|шушары|долгопрудный|солнечногорск|харовск|мытищи|подольск|химки|мурино|кудрово)",
+    re.IGNORECASE,
+)
+
+GEO_ANCHOR_RE = re.compile(
+    r"(?:^|[\s,])(?:[1-6]\d{5})(?=$|[\s,])"
+    r"|(?<![а-яё])(?:р-н|р-он|район|м\.?\s*р-н|г\.?\s*о\.|м\.?\s*о\.|г\.?\s*п\.|с\.?\s*п\.|р\.?\s*п\.|обл\.?|область|край|респ\.?|республика)",
     re.IGNORECASE,
 )
 
@@ -708,9 +715,16 @@ def enrich_address_text(
     # Удаляем телефоны, email, ФИО и контактные примечания по 152-ФЗ ДО обогащения и отправки в ФИАС
     pre_pii = preprocess_address(raw_str)
     working = _normalize_spacing_and_abbrev(pre_pii.cleaned_full or raw_str)
+    notes: list[str] = []
+
+    # Раскрываем краткие названия известных РЦ ("Перекрёсток Литвиново", "РЦ Шушары" и т.п.)
+    rc_match = resolve_rc_alias(raw_str) or resolve_rc_alias(working)
+    if rc_match:
+        working, rc_label = rc_match
+        notes.append(f"Раскрыт алиас РЦ: {rc_label}")
+
     working, landmark = _extract_landmark(working)
     low = working.lower()
-    notes: list[str] = []
 
     inferred_region: str | None = None
     inferred_city: str | None = None
@@ -761,8 +775,8 @@ def enrich_address_text(
                     break
 
         low = working.lower()
-        # Если в адресе вообще нет ни города, ни населённого пункта -> пробуем контекст (Мск/СПб из имени файла/темы или настройки)
-        if not CITY_INDICATOR_RE.search(working):
+        # Если в адресе вообще нет ни города/н.п., ни области/района/индекса -> пробуем контекст (Мск/СПб из имени файла/темы или настройки)
+        if not CITY_INDICATOR_RE.search(working) and not REGION_INDICATOR_RE.search(working) and not GEO_ANCHOR_RE.search(working):
             ctx_merged = dict(context_hints or {})
             if default_city_hint and not ctx_merged.get("default_city_hint"):
                 ctx_merged["default_city_hint"] = default_city_hint

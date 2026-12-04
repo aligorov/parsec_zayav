@@ -20,11 +20,13 @@ def detect_file_format(file_path: Path, filename: str = "") -> str:
     if head.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
         return "xls_biff"
 
-    # ZIP / OOXML (.xlsx)
+    # ZIP / OOXML (.docx, .xlsx)
     if head.startswith((b"PK\x03\x04", b"PK\x05\x06")):
         try:
             with zipfile.ZipFile(file_path, "r") as zf:
                 names = set(zf.namelist())
+                if any(n.startswith("word/") for n in names) or "word/document.xml" in names:
+                    return "docx"
                 if any(n.startswith("xl/") for n in names) or "[Content_Types].xml" in names:
                     return "xlsx"
         except zipfile.BadZipFile:
@@ -44,6 +46,8 @@ def detect_file_format(file_path: Path, filename: str = "") -> str:
     ext = (Path(filename or file_path.name).suffix or "").lower()
     if ext == ".pdf":
         return "pdf"
+    if ext == ".docx":
+        return "docx"
     if ext == ".xlsx":
         return "xlsx"
     if ext == ".xls":

@@ -60,6 +60,17 @@ FLOOR_RE = re.compile(
     r"(?:^|[\s,])(?:эт\.?|этаж)\s*\.?\s*(-?[0-9]+(?:/[0-9]+)?)",
     re.IGNORECASE,
 )
+WAREHOUSE_DETAIL_RE = re.compile(
+    r"(?:^|[\s,;]+)((?:блок|чз\.?|часть\s+здания|пом\.?|помещ\.?|помещение|ворота|рампа|док|секция|ячейка|пандус)(?:\s*\.?\s*|\s+№\s*)\d+[0-9А-Яа-яA-Za-z/-]*)",
+    re.IGNORECASE,
+)
+INDUSTRIAL_STREET_HINT_RE = re.compile(
+    r"(?:ш\.|шоссе|промзона|тер\.|парк|склад|рц\b|база|тракт|магистраль|пр-д|проезд|тупик|зона)",
+    re.IGNORECASE,
+)
+TRAILING_TWO_NUMS_RE = re.compile(
+    r",\s*([0-9]+[А-Яа-яA-Za-z]?)\s*,\s*([0-9]+[А-Яа-яA-Za-z]?)\s*$"
+)
 
 ABBREV_REPLACEMENTS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bг\.\s*", re.IGNORECASE), "г "),
@@ -259,6 +270,27 @@ def preprocess_address(raw: str | None) -> PreprocessedAddress:
     working, stripped_names = _strip_person_names(working)
     if stripped_names:
         comments.extend(f"Контакт: {n}" for n in stripped_names)
+
+    # Выносим складскую детализацию (блок, эт., чз., пом., рампа, ворота) в комментарий до отправки в DaData/ФИАС
+    for wm in WAREHOUSE_DETAIL_RE.finditer(working):
+        tok = wm.group(1).strip(" ,;.")
+        if tok:
+            comments.append(tok)
+    working = WAREHOUSE_DETAIL_RE.sub(" ", working)
+
+    # Для промышленных/логистических адресов ("Московское ш., 181, 4") второе число — корпус, а не квартира
+    if (
+        INDUSTRIAL_STREET_HINT_RE.search(working)
+        and not FLAT_RE.search(working)
+        and not CORPUS_RE.search(working)
+        and not BUILDING_RE.search(working)
+    ):
+        m_two = TRAILING_TWO_NUMS_RE.search(working)
+        if m_two:
+            working = (
+                working[: m_two.start()]
+                + f", д. {m_two.group(1)}, корп. {m_two.group(2)}"
+            )
 
     # Extract postal code
     postal_code: str | None = None

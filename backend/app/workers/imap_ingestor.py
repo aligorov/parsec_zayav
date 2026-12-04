@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio
 import email
 import imaplib
+import io
 import logging
 import signal
+import zipfile
 from datetime import UTC, datetime
 from email.header import decode_header
 from email.message import Message
@@ -20,21 +22,28 @@ from app.core.logging import configure_logging
 from app.models.job import ProcessingJob
 from app.models.mail import Attachment, EmailMessage
 from app.services.parsers.detector import detect_file_format
+from app.services.parsers.email_body_parser import is_likely_order_email_body
 from app.services.settings_service import get_setting_group, open_imap_client, resolve_imap_password
 from app.services.storage_service import save_bytes_to_storage
 from app.workers.common import listen_pg_channels, update_heartbeat
 
 logger = logging.getLogger(__name__)
 
-SUPPORTED_EXTS = {".xls", ".xlsx", ".xlsm", ".pdf", ".csv", ".html", ".htm", ".xml"}
+SUPPORTED_EXTS = {".xls", ".xlsx", ".xlsm", ".docx", ".pdf", ".csv", ".html", ".htm", ".xml", ".zip"}
+SUPPORTED_INNER_EXTS = SUPPORTED_EXTS - {".zip"}
 SUPPORTED_MIME_EXT_MAP = {
     "application/pdf": ".pdf",
     "application/vnd.ms-excel": ".xls",
     "application/vnd.ms-excel.sheet.macroenabled.12": ".xlsm",
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+    "application/zip": ".zip",
+    "application/x-zip-compressed": ".zip",
     "text/csv": ".csv",
     "application/csv": ".csv",
 }
+ZIP_MAX_FILES = 20
+ZIP_MAX_TOTAL_BYTES = 50 * 1024 * 1024
 IMAP_FETCH_CHUNK_SIZE = 10
 IMAP_MAX_UIDS_PER_POLL = 200
 IMAP_SOCKET_TIMEOUT_SEC = 45
@@ -61,6 +70,60 @@ def _decode_mime_header(val: str | None) -> str:
     return "".join(out).replace("\x00", "").replace("\r", "").replace("\n", " ").strip()
 
 
+def _decode_zip_member_name(info: zipfile.ZipInfo) -> str:
+    """Корректно декодирует кириллические имена файлов в ZIP-архивах (Windows CP866 / UTF-8)."""
+    raw_name = info.filename
+    if info.flag_bits & 0x800:
+        return raw_name
+    try:
+        raw_bytes = raw_name.encode("cp437")
+    except UnicodeEncodeError:
+        return raw_name
+    for enc in ("utf-8", "cp866", "cp1251"):
+        try:
+            return raw_bytes.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw_name
+
+
+def _unpack_zip_attachments(zip_bytes: bytes, zip_name: str) -> list[tuple[str, bytes]]:
+    """Безопасно распаковывает ZIP-вложение, возвращая только поддерживаемые файлы заявок."""
+    extracted: list[tuple[str, bytes]] = []
+    total_bytes = 0
+    try:
+        with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                member_name = _decode_zip_member_name(info)
+                base_name = Path(member_name).name
+                if (
+                    not base_name
+                    or base_name.startswith("._")
+                    or "__MACOSX" in member_name.split("/")
+                ):
+                    continue
+                ext = Path(base_name).suffix.lower()
+                if ext not in SUPPORTED_INNER_EXTS:
+                    continue
+                if info.file_size > ZIP_MAX_TOTAL_BYTES or (total_bytes + info.file_size) > ZIP_MAX_TOTAL_BYTES:
+                    logger.warning("ZIP '%s' exceeded size limit on member '%s'", zip_name, base_name)
+                    break
+                data = zf.read(info)
+                total_bytes += len(data)
+                if total_bytes > ZIP_MAX_TOTAL_BYTES:
+                    break
+                extracted.append((base_name, data))
+                if len(extracted) >= ZIP_MAX_FILES:
+                    break
+    except zipfile.BadZipFile:
+        logger.warning("Skipping corrupt ZIP attachment '%s'", zip_name)
+    except Exception as exc:
+        logger.warning("Failed to unpack ZIP attachment '%s': %s", zip_name, exc)
+    return extracted
+
+
 def _extract_email_parts(msg: Message) -> tuple[str | None, str | None, list[tuple[str, bytes]]]:
     text_parts: list[str] = []
     html_parts: list[str] = []
@@ -81,7 +144,11 @@ def _extract_email_parts(msg: Message) -> tuple[str | None, str | None, list[tup
             ext = Path(filename or "file.bin").suffix.lower() if filename else ""
             if ext in SUPPORTED_EXTS or ctype in SUPPORTED_MIME_EXT_MAP:
                 fallback_ext = ext or SUPPORTED_MIME_EXT_MAP.get(ctype, ".bin")
-                files.append((filename or f"attachment{fallback_ext}", payload))
+                resolved_name = filename or f"attachment{fallback_ext}"
+                if fallback_ext == ".zip" or ctype in ("application/zip", "application/x-zip-compressed"):
+                    files.extend(_unpack_zip_attachments(payload, resolved_name))
+                else:
+                    files.append((resolved_name, payload))
             continue
 
         charset = part.get_content_charset() or "utf-8"
@@ -301,7 +368,7 @@ async def _persist_imap_email(
                         uid,
                         att_exc,
                     )
-        elif (body_html and "<table" in body_html.lower()) or (body_text and len(body_text) > 20):
+        elif is_likely_order_email_body(subject, body_text, body_html):
             body_bytes = (body_html or body_text or "").encode("utf-8")
             att_path, digest = save_bytes_to_storage(body_bytes, "email_body.html", subdir="attachments")
             att = Attachment(

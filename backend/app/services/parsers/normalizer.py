@@ -8,6 +8,7 @@ from typing import Any
 
 from app.services.address.enricher import has_address_signals
 from app.services.parsers.detector import detect_file_format
+from app.services.parsers.docx_parser import parse_docx
 from app.services.parsers.excel_parser import (
     parse_csv_file,
     parse_html_table,
@@ -255,7 +256,7 @@ HEADER_CONSIGNEE_RE = re.compile(
     re.IGNORECASE,
 )
 TEMP_HEADER_RE = re.compile(
-    r"(?:Температурный\s+режим(?:\s+перевозки)?|Температура|t\s*режим)\s*[:\-–]\s*(.+)",
+    r"(?:Температурный\s+режим(?:\s+перевозки)?|Температура|t\s*режим)\s*(?::\s*|\s+[–—-]\s+|\s+(?=[+-]?\d))(.+)",
     re.IGNORECASE,
 )
 
@@ -306,6 +307,7 @@ class ExtractedOrderPayload:
     items: list[NormalizedItem] = field(default_factory=list)
     preview_data: dict[str, Any] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
+    non_order_reason: str | None = None
 
 
 def sanitize_spreadsheet_cell(value: Any) -> str:
@@ -516,6 +518,58 @@ _REQUISITES_LINE_RE = re.compile(
     r"(?:реквизиты|банковск|бик\s*:|к/с\b|р/с\b|огрн\b|юридическ\w+\s+адрес|почтов\w+\s+адрес|фактическ\w+\s+адрес)",
     re.IGNORECASE,
 )
+_NON_ORDER_DATE_LINE_RE = re.compile(
+    r"(?:дата\s+рожд|рожд(?:ения|\.)|паспорт|выдан\b|удостоверени|свидетельств|огрн\b|действует\s+на\s+основании|доверенност\w+\s+от|устав\w*\s+от|ред\.\s*от)",
+    re.IGNORECASE,
+)
+
+_NON_ORDER_DOC_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (
+        re.compile(r"(?:универсальный\s+передаточный\s+документ|унифицированная\s+форма\s+№\s*торг-12|сч[её]т-фактура\s*№)", re.IGNORECASE),
+        "Бухгалтерский документ (УПД / Счёт-фактура / ТОРГ-12), не заявка на перевозку",
+    ),
+    (
+        re.compile(r"(?:ведомость\s+по\s+заказам\s+покупателей|ведомость\s+по\s+товарам|оборотно-сальдовая\s+ведомость)", re.IGNORECASE),
+        "Аналитический отчёт/ведомость 1С, не заявка на перевозку",
+    ),
+    (
+        re.compile(r"(?:акт\s+о\s+приемке\s+выполненных\s+работ|унифицированная\s+форма\s+№\s*кс-[23]|справка\s+о\s+стоимости\s+выполненных\s+работ)", re.IGNORECASE),
+        "Строительный акт КС-2/КС-3, не заявка на перевозку",
+    ),
+    (
+        re.compile(r"(?:^|\s)доверенность\s*№", re.IGNORECASE),
+        "Доверенность, не заявка на перевозку",
+    ),
+]
+
+_ORDER_OVERRIDE_MARKER_RE = re.compile(
+    r"(?:договор\s*[-–—]\s*заявк|заявка\s+на\s+(?:перевозк|доставк|транспорт|отгрузк)|транспортная\s+заявка|адрес\s+погрузки|адрес\s+разгрузки)",
+    re.IGNORECASE,
+)
+
+
+def _is_plausible_order_date(norm_date: str | None) -> bool:
+    """Отсекает даты рождения, паспортные и исторические даты (год < 2020 или > 2035)."""
+    if not norm_date:
+        return False
+    m = re.match(r"^(\d{2})\.(\d{2})\.(\d{4})$", norm_date.strip())
+    if not m:
+        return False
+    year = int(m.group(3))
+    return 2020 <= year <= 2035
+
+
+def detect_non_order_document(lines: list[str], filename: str = "") -> str | None:
+    """Определяет бухгалтерские/отчётные документы (УПД, ТОРГ-12, Ведомость 1С, КС-2, Доверенность)."""
+    sample = "\n".join(lines[:35])
+    if filename:
+        sample = f"{filename}\n{sample}"
+    if _ORDER_OVERRIDE_MARKER_RE.search(sample):
+        return None
+    for pat, reason in _NON_ORDER_DOC_PATTERNS:
+        if pat.search(sample):
+            return reason
+    return None
 
 
 def extract_metadata_from_lines(lines: list[str]) -> dict[str, str | None]:
@@ -545,10 +599,12 @@ def extract_metadata_from_lines(lines: list[str]) -> dict[str, str | None]:
                 num = m.group(1).strip(".,;:")
                 if not num.lower().startswith(("от", "на", "по")):
                     meta["order_number"] = num
-        if not meta["order_date"]:
+        if not meta["order_date"] and not _NON_ORDER_DATE_LINE_RE.search(line):
             m = DATE_RE.search(line)
             if m:
-                meta["order_date"] = normalize_date_str(m.group(1))
+                cand_date = normalize_date_str(m.group(1))
+                if _is_plausible_order_date(cand_date):
+                    meta["order_date"] = cand_date
         if in_requisites_section:
             continue
         if not meta["origin_raw_address"] and "силами" not in low_line:
@@ -596,6 +652,8 @@ def parse_document_file(
         return parse_xls_biff(file_path)
     if fmt == "xlsx":
         return parse_xlsx(file_path)
+    if fmt == "docx":
+        return parse_docx(file_path)
     if fmt == "html_table":
         return parse_html_table(file_path)
     if fmt == "xml_ssml":
@@ -648,12 +706,83 @@ def _pick_best_sheet(doc: ParsedDocument) -> ParsedSheet | None:
     return scored[0][1]
 
 
+_KV_LABEL_PREFIXES = (
+    "место погрузки",
+    "место загрузки",
+    "место отгрузки",
+    "место отправления",
+    "адрес погрузки",
+    "адрес отправления",
+    "адрес отгрузки",
+    "пункт погрузки",
+    "пункт отправления",
+    "место выгрузки",
+    "место разгрузки",
+    "место доставки",
+    "место назначения",
+    "адрес выгрузки",
+    "адрес разгрузки",
+    "адрес доставки",
+    "адрес назначения",
+    "пункт выгрузки",
+    "пункт разгрузки",
+    "пункт назначения",
+    "дата и время погрузки",
+    "дата/время погрузки",
+    "дата погрузки",
+    "дата отправления",
+    "дата отгрузки",
+    "дата загрузки",
+    "дата и время выгрузки",
+    "дата/время выгрузки",
+    "дата и время разгрузки",
+    "дата/время разгрузки",
+    "дата выгрузки",
+    "дата разгрузки",
+    "дата прибытия",
+    "дата доставки",
+    "грузоотправитель",
+    "грузополучатель",
+    "заказчик",
+    "исполнитель",
+    "наименование груза",
+    "температурный режим",
+    "режим t",
+    "температура",
+    "количество паллет",
+    "кол-во паллет",
+    "вес груза",
+    "вес кг",
+    "вес",
+    "объем",
+    "объём",
+    "стоимость",
+    "ставка",
+    "фрахт",
+    "конт. тел",
+    "телефон",
+    "контакт",
+)
+
+_INLINE_KV_LINE_RE = re.compile(
+    r"^("
+    + "|".join(re.escape(p) for p in sorted(_KV_LABEL_PREFIXES, key=len, reverse=True))
+    + r")(?:\s*[:\-–—]\s*|\s+)(.+)$",
+    re.IGNORECASE,
+)
+
+
+def _is_known_kv_label(text: str) -> bool:
+    low = text.strip().rstrip(":").lower()
+    return any(low == p or low.startswith(p + " ") for p in _KV_LABEL_PREFIXES)
+
+
 def _try_extract_key_value_order(
     doc: ParsedDocument,
     email_subject: str | None = None,
     email_body_text: str | None = None,
 ) -> ExtractedOrderPayload | None:
-    """Извлекает единую каноническую строку из анкетного Договор-Заявка (PDF/скан с несколькими мини-таблицами)."""
+    """Извлекает единую каноническую строку из анкетного Договор-Заявка (PDF/DOCX/скан с несколькими мини-таблицами)."""
     kv_pairs: list[tuple[str, str]] = []
     all_lines: list[str] = []
     if email_subject:
@@ -672,18 +801,21 @@ def _try_extract_key_value_order(
                 if c and (not row_clean or row_clean[-1] != c):
                     row_clean.append(c)
             if len(row_clean) >= 2:
-                # В многоколоночных / объединённых таблицах пропускаем пустые колонки-распорки,
-                # объединяя непустые пары (ключ->значение), не склеивая два заголовка подряд ("Погрузка силами:" -> "Выгрузка силами:")
-                i = 0
-                while i < len(row_clean) - 1:
-                    k = row_clean[i]
-                    v = row_clean[i + 1]
-                    if k.endswith(":") and v.endswith(":"):
-                        i += 1
-                        continue
-                    if k and v and k != v:
-                        kv_pairs.append((k, v))
-                    i += 2
+                # Если ячейка 0 — известное поле анкеты, а справа нет других полей анкеты (pdfplumber разбил значение по словам),
+                # склеиваем всю правую часть обратно в единое значение.
+                if _is_known_kv_label(row_clean[0]) and not any(_is_known_kv_label(c) for c in row_clean[1:]):
+                    kv_pairs.append((row_clean[0], " ".join(row_clean[1:])))
+                else:
+                    i = 0
+                    while i < len(row_clean) - 1:
+                        k = row_clean[i]
+                        v = row_clean[i + 1]
+                        if k.endswith(":") and v.endswith(":"):
+                            i += 1
+                            continue
+                        if k and v and k != v:
+                            kv_pairs.append((k, v))
+                        i += 2
             for c in row_clean:
                 if c not in all_lines:
                     all_lines.append(c)
@@ -699,10 +831,28 @@ def _try_extract_key_value_order(
             if s and s not in all_lines:
                 all_lines.append(s)
 
+    for ln in all_lines:
+        m_inline = _INLINE_KV_LINE_RE.match(ln.strip())
+        if m_inline:
+            pair = (m_inline.group(1).strip(), m_inline.group(2).strip())
+            if pair not in kv_pairs:
+                kv_pairs.append(pair)
+
     joined_lower = " ".join(all_lines).lower()
     is_kv_form = any(
         marker in joined_lower
-        for marker in ("место погрузки", "место выгрузки", "договор-заявк", "заявка на транспортные услуги")
+        for marker in (
+            "место погрузки",
+            "место выгрузки",
+            "адрес погрузки",
+            "адрес разгрузки",
+            "адрес выгрузки",
+            "договор-заявк",
+            "договор - заявк",
+            "договор — заявк",
+            "заявка на транспортные услуги",
+            "заявка на перевозк",
+        )
     )
     if not is_kv_form:
         return None
@@ -804,6 +954,8 @@ def _try_extract_key_value_order(
                 "дата выгрузки",
                 "дата и время выгрузки",
                 "дата/время выгрузки",
+                "дата и время разгрузки",
+                "дата/время разгрузки",
                 "дата прибытия",
                 "дата разгрузки",
                 "дата доставки",
@@ -933,12 +1085,211 @@ def _try_extract_key_value_order(
     )
 
 
+_SHORT_DATE_RE = re.compile(r"\b(\d{1,2})\.(\d{2})(?:\.(\d{2,4}))?\b")
+_FREE_TEXT_CLIENT_RE = re.compile(
+    r"(?i)(?:для\s+клиента|клиент\s*[:\-–]?|грузополучатель\s*[:\-–]?)\s*([А-ЯЁA-Z0-9«\"][^,\n;.*!?]{2,80})"
+)
+_FREE_TEXT_TRANSPORT_RE = re.compile(
+    r"(?i)\b((?:тс|реф(?:рижератор)?|фура|машин[аыу]|газель)\s*\d*\s*(?:т|тонн|п|пал(?:лет)?)?|\d{1,2}\s*(?:т|тонн)\s*(?:\([^)]+\))?)"
+)
+_FREE_TEXT_WEIGHT_RE = re.compile(r"(?i)\b(\d+(?:[.,]\d+)?)\s*(кг|т\b|тонн)")
+_FREE_TEXT_PALLETS_RE = re.compile(r"(?i)\b(\d+(?:[.,]\d+)?)\s*(?:паллет|палет|пал\.?|плт\.?|европаллет)")
+_FREE_TEXT_TIME_RE = re.compile(r"(?i)\b(?:на|к|в)\s*(\d{1,2}:\d{2})\b")
+
+
+def _try_extract_free_text_email_order(
+    doc: ParsedDocument,
+    email_subject: str | None = None,
+    email_body_text: str | None = None,
+) -> ExtractedOrderPayload | None:
+    """Извлекает структурированную заявку из короткого свободного текста письма (например, 'Необходимо заказать ТС 20т (мороз) на 07.12 для клиента ...')."""
+    if doc.detected_format != "email_body":
+        return None
+    raw_text = (doc.full_text or email_body_text or "").strip()
+    combined = f"{email_subject or ''}\n{raw_text}".strip()
+    if len(combined) < 15:
+        return None
+
+    clean_text = combined.replace("*", " ")
+    lines = [ln.strip() for ln in clean_text.splitlines() if ln.strip()]
+    meta = extract_metadata_from_lines(lines)
+
+    # Дата (в т.ч. короткая '07.12' без года — подставляем текущий год)
+    dep_date = meta["order_date"]
+    if not dep_date:
+        m_dt = _SHORT_DATE_RE.search(clean_text)
+        if m_dt:
+            dd = int(m_dt.group(1))
+            mm = int(m_dt.group(2))
+            yy_raw = m_dt.group(3)
+            if 1 <= dd <= 31 and 1 <= mm <= 12:
+                if yy_raw:
+                    year = int(yy_raw) + 2000 if len(yy_raw) == 2 else int(yy_raw)
+                else:
+                    from datetime import datetime
+
+                    year = datetime.now().year
+                if 2020 <= year <= 2035:
+                    dep_date = f"{dd:02d}.{mm:02d}.{year:04d}"
+
+    # Температурный режим
+    temp_val = meta["temperature_regime"]
+    low_clean = clean_text.lower()
+    if not temp_val:
+        if any(w in low_clean for w in ("мороз", "замороз", "-18")):
+            temp_val = "-18"
+        elif any(w in low_clean for w in ("охлажд", "+2", "+4", "+6")):
+            temp_val = "+2..+4"
+
+    # Тип ТС
+    transport_type = None
+    m_tr = _FREE_TEXT_TRANSPORT_RE.search(clean_text)
+    if m_tr:
+        transport_type = re.sub(r"\s+", " ", m_tr.group(1)).strip(" .,;")
+
+    # Вес и паллеты
+    weight_kg: Decimal | None = None
+    m_w = _FREE_TEXT_WEIGHT_RE.search(clean_text)
+    if m_w:
+        w_num = parse_decimal(m_w.group(1))
+        if w_num is not None:
+            weight_kg = w_num * Decimal("1000") if m_w.group(2).lower().startswith("т") else w_num
+
+    pallets: Decimal | None = None
+    m_p = _FREE_TEXT_PALLETS_RE.search(clean_text)
+    if m_p:
+        pallets = parse_decimal(m_p.group(1))
+
+    # Клиент / грузополучатель
+    consignee = meta["consignee"] or meta["counterparty_name"]
+    if not consignee:
+        m_cl = _FREE_TEXT_CLIENT_RE.search(clean_text)
+        if m_cl:
+            consignee = _clean_company_name(m_cl.group(1))
+
+    time_m = _FREE_TEXT_TIME_RE.search(clean_text)
+    time_hint = f"Подача: {time_m.group(1)}" if time_m else None
+
+    origin_addr = meta["origin_raw_address"]
+    dest_addr = meta["raw_address"]
+
+    # Считаем, сколько осмысленных логистических атрибутов удалось вытащить
+    signals = sum(
+        1
+        for val in (dep_date, temp_val, transport_type, weight_kg, pallets, consignee, origin_addr, dest_addr)
+        if val is not None
+    )
+    if signals < 2:
+        return None
+
+    comment_parts = [p for p in (time_hint, raw_text[:300] if raw_text else None) if p]
+    comment_str = "; ".join(comment_parts) or None
+    first_sh = doc.sheets[0] if doc.sheets else ParsedSheet(sheet_name="EmailBody", raw_grid=[])
+
+    item = NormalizedItem(
+        line_no=1,
+        customer_inn=meta["counterparty_inn"],
+        row_num_raw="1",
+        document_number=meta["order_number"],
+        transport_type=transport_type or "Авто",
+        origin_raw_address=origin_addr,
+        departure_date=dep_date,
+        consignee=consignee,
+        raw_address=dest_addr,
+        pallets=pallets,
+        weight_kg=weight_kg,
+        temperature_regime=temp_val,
+        comment=comment_str,
+        name=consignee or (email_subject or "Заявка из письма")[:120],
+        quantity=pallets,
+        raw_row={"email_subject": email_subject or "", "email_text": raw_text[:500]},
+    )
+
+    warnings = list(doc.warnings)
+    if not origin_addr and not dest_addr:
+        warnings.append("Извлечено из свободного текста письма — требуется проверка адресов погрузки/разгрузки")
+
+    return ExtractedOrderPayload(
+        detected_format=doc.detected_format,
+        sheet_name=first_sh.sheet_name,
+        header_hash=first_sh.header_hash,
+        raw_headers=first_sh.headers,
+        column_map={},
+        order_number=meta["order_number"],
+        order_date=dep_date,
+        counterparty_inn=meta["counterparty_inn"],
+        counterparty_name=meta["counterparty_name"] or consignee,
+        origin_raw_address=origin_addr,
+        raw_address=dest_addr,
+        delivery_comment=comment_str,
+        items=[item],
+        preview_data={
+            "sheet_name": first_sh.sheet_name,
+            "source_kind": first_sh.source_kind,
+            "headers": ["Поле", "Значение"],
+            "rows": [
+                ["Дата отправления", dep_date or ""],
+                ["Транспорт", transport_type or ""],
+                ["Температура", temp_val or ""],
+                ["Грузополучатель", consignee or ""],
+                ["Адрес погрузки", origin_addr or ""],
+                ["Адрес разгрузки", dest_addr or ""],
+                ["Текст письма", raw_text[:400]],
+            ],
+            "meta_lines": lines[:20],
+            "raw_grid": first_sh.raw_grid[:40],
+        },
+        warnings=warnings,
+    )
+
+
 def build_order_payload(
     doc: ParsedDocument,
     saved_column_map: dict[str, Any] | None = None,
     email_subject: str | None = None,
     email_body_text: str | None = None,
+    filename: str = "",
 ) -> ExtractedOrderPayload:
+    # Проверка на непрофильные бухгалтерские/отчётные документы (УПД, ТОРГ-12, Ведомость 1С, КС-2, Доверенность)
+    doc_head_lines: list[str] = []
+    for sh in doc.sheets[:2]:
+        doc_head_lines.extend(sh.meta_lines[:20])
+        for row in sh.raw_grid[:15]:
+            joined = " ".join(c for c in row if c)
+            if joined:
+                doc_head_lines.append(joined)
+    if doc.full_text:
+        doc_head_lines.extend(ln.strip() for ln in doc.full_text.splitlines()[:25] if ln.strip())
+
+    non_order_reason = detect_non_order_document(doc_head_lines, filename=filename)
+    if non_order_reason:
+        first_sh = doc.sheets[0] if doc.sheets else ParsedSheet(sheet_name="empty", raw_grid=[])
+        return ExtractedOrderPayload(
+            detected_format=doc.detected_format,
+            sheet_name=first_sh.sheet_name,
+            header_hash=first_sh.header_hash,
+            raw_headers=first_sh.headers,
+            column_map={},
+            order_number=None,
+            order_date=None,
+            counterparty_inn=None,
+            counterparty_name=None,
+            origin_raw_address=None,
+            raw_address=None,
+            delivery_comment=None,
+            items=[],
+            preview_data={
+                "sheet_name": first_sh.sheet_name,
+                "source_kind": first_sh.source_kind,
+                "headers": first_sh.headers,
+                "rows": first_sh.rows[:20],
+                "meta_lines": first_sh.meta_lines[:20],
+                "raw_grid": first_sh.raw_grid[:30],
+            },
+            warnings=list(doc.warnings) + [f"Документ не является заявкой: {non_order_reason}"],
+            non_order_reason=non_order_reason,
+        )
+
     kv_payload = _try_extract_key_value_order(
         doc, email_subject=email_subject, email_body_text=email_body_text
     )
@@ -1141,6 +1492,13 @@ def build_order_payload(
                 raw_row=row_dict,
             )
         )
+
+    if not items and doc.detected_format == "email_body":
+        free_text_payload = _try_extract_free_text_email_order(
+            doc, email_subject=email_subject, email_body_text=email_body_text
+        )
+        if free_text_payload is not None:
+            return free_text_payload
 
     origin_raw = meta["origin_raw_address"] or (origin_addresses[0] if origin_addresses else None)
     dest_raw = meta["raw_address"] or (dest_addresses[0] if dest_addresses else None)

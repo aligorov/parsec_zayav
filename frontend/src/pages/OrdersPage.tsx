@@ -114,7 +114,7 @@ export const OrdersPage: React.FC = () => {
         <div>
           <h1 className="text-xl font-semibold text-slate-100">Входящие заявки и разбор</h1>
           <p className="text-xs text-slate-400">
-            Автоматический приём из IMAP / ручная загрузка (.xls TDSheet, .xlsx, .pdf + OCR) и выгрузка в 1С по OpenAPI
+            Автоматический приём из IMAP / ручная загрузка (.xls TDSheet, .xlsx, .docx, .pdf + OCR) и выгрузка в 1С по OpenAPI
           </p>
         </div>
 
@@ -122,7 +122,7 @@ export const OrdersPage: React.FC = () => {
           <input
             ref={fileRef}
             type="file"
-            accept=".xls,.xlsx,.pdf,.csv,.html,.htm,.xml"
+            accept=".xls,.xlsx,.xlsm,.docx,.pdf,.csv,.html,.htm,.xml"
             onChange={handleUpload}
             className="hidden"
           />
@@ -146,7 +146,7 @@ export const OrdersPage: React.FC = () => {
             className="px-3.5 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
           >
             <Upload className="w-4 h-4" />
-            {uploading ? "Загрузка..." : "Загрузить заявку (.xls/.xlsx/.pdf/.csv)"}
+            {uploading ? "Загрузка..." : "Загрузить заявку (.xls/.xlsx/.docx/.pdf)"}
           </button>
           <button
             onClick={() => load()}
