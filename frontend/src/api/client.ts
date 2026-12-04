@@ -166,6 +166,14 @@ export interface ParsingProfile {
   updated_at: string;
 }
 
+export interface RcAliasItem {
+  id: string;
+  label: string;
+  keywords: string;
+  canonical_address: string;
+  enabled: boolean;
+}
+
 export interface ApiToken {
   id: string;
   name: string;
@@ -359,6 +367,18 @@ export const api = {
     }),
   deleteCache: (id: string) =>
     request<{ status: string }>(`/api/v1/addresses/cache/${id}`, { method: "DELETE" }),
+
+  listRcAliases: () =>
+    request<{ items: RcAliasItem[] }>("/api/v1/addresses/rc-aliases"),
+  saveRcAliases: (items: RcAliasItem[]) =>
+    request<{ items: RcAliasItem[] }>("/api/v1/addresses/rc-aliases", {
+      method: "PUT",
+      body: JSON.stringify({ items }),
+    }),
+  resetRcAliases: () =>
+    request<{ items: RcAliasItem[] }>("/api/v1/addresses/rc-aliases/reset", {
+      method: "POST",
+    }),
 
   listProfiles: () => request<ParsingProfile[]>("/api/v1/profiles"),
   createProfile: (payload: Record<string, unknown>) =>

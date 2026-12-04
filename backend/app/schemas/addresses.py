@@ -72,3 +72,15 @@ class AddressCacheUpsertIn(BaseModel):
     okato: str | None = None
     fias_details: dict[str, Any] = Field(default_factory=dict)
     is_verified: bool = True
+
+
+class RcAliasItem(BaseModel):
+    id: str = Field(default="", max_length=64, description="Уникальный идентификатор алиаса")
+    label: str = Field(..., min_length=1, max_length=120, description="Название РЦ / склада")
+    keywords: str = Field(..., min_length=1, max_length=500, description="Ключевые фразы через запятую")
+    canonical_address: str = Field(..., min_length=5, max_length=500, description="Полный эталонный адрес")
+    enabled: bool = Field(default=True, description="Активен ли алиас при парсинге")
+
+
+class RcAliasesPayload(BaseModel):
+    items: list[RcAliasItem] = Field(default_factory=list, description="Список алиасов РЦ")

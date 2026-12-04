@@ -707,6 +707,7 @@ def enrich_address_text(
     default_city_hint: str = "",
     default_region_hint: str = "",
     auto_enrich_city: bool = True,
+    rc_aliases: list[dict[str, Any]] | None = None,
 ) -> EnrichmentResult:
     raw_str = (raw or "").strip()
     if not raw_str:
@@ -718,7 +719,7 @@ def enrich_address_text(
     notes: list[str] = []
 
     # Раскрываем краткие названия известных РЦ ("Перекрёсток Литвиново", "РЦ Шушары" и т.п.)
-    rc_match = resolve_rc_alias(raw_str) or resolve_rc_alias(working)
+    rc_match = resolve_rc_alias(raw_str, aliases=rc_aliases) or resolve_rc_alias(working, aliases=rc_aliases)
     if rc_match:
         working, rc_label = rc_match
         notes.append(f"Раскрыт алиас РЦ: {rc_label}")

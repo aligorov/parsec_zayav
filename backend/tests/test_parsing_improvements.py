@@ -327,3 +327,58 @@ async def test_auto_send_to_1c_blocks_empty_address_and_sender_defaults_autofill
     order3 = await process_attachment_to_order(db_session, att3.id)
     assert order3.status == "rejected"
     assert any("не является заявкой" in w.lower() for w in (order3.parse_warnings or []))
+
+
+@pytest.mark.asyncio
+async def test_rc_aliases_api_crud_and_live_resolution(api_client):
+    """Словарь РЦ доступен через API (GET/PUT/POST reset) и сразу применяется адресным движком."""
+    from app.core.config import get_config
+
+    cfg = get_config()
+    login_resp = await api_client.post(
+        "/api/v1/auth/login",
+        json={"username": cfg.security.ui_username, "password": cfg.secrets.ui_admin_password},
+    )
+    assert login_resp.status_code == 200
+    ui_headers = {"Authorization": f"Bearer {login_resp.json()['access_token']}"}
+
+    r_get = await api_client.get("/api/v1/addresses/rc-aliases", headers=ui_headers)
+    assert r_get.status_code == 200
+    items = r_get.json()["items"]
+    assert len(items) >= 7
+
+    # Добавляем пользовательский алиас РЦ
+    custom_items = items + [
+        {
+            "id": "",
+            "label": "РЦ Пятёрочка Пушкино",
+            "keywords": "пятерочка пушкино, рц пушкино",
+            "canonical_address": "141200, Московская область, г. Пушкино, Ярославское ш., д. 200",
+            "enabled": True,
+        }
+    ]
+    r_put = await api_client.put(
+        "/api/v1/addresses/rc-aliases",
+        json={"items": custom_items},
+        headers=ui_headers,
+    )
+    assert r_put.status_code == 200
+    saved = r_put.json()["items"]
+    assert any(it["label"] == "РЦ Пятёрочка Пушкино" and it["id"] for it in saved)
+
+    # Проверяем, что адресный движок сразу раскрывает новый алиас
+    r_test = await api_client.post(
+        "/api/v1/addresses/test",
+        json={"raw_address": "РЦ Пушкино"},
+        headers=ui_headers,
+    )
+    assert r_test.status_code == 200
+    body = r_test.json()
+    assert "Ярославское" in body["normalized_address"] or "Ярославское" in body["cleaned_address"]
+
+    # Сброс к стандартному словарю
+    r_reset = await api_client.post("/api/v1/addresses/rc-aliases/reset", headers=ui_headers)
+    assert r_reset.status_code == 200
+    reset_items = r_reset.json()["items"]
+    assert not any(it["label"] == "РЦ Пятёрочка Пушкино" for it in reset_items)
+

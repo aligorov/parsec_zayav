@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_config
 from app.models.settings import AppSetting
+from app.services.address.rc_aliases import DEFAULT_RC_ALIASES
 
 DEFAULT_SETTINGS: dict[str, dict[str, Any]] = {
     "imap": {
@@ -60,6 +61,9 @@ DEFAULT_SETTINGS: dict[str, dict[str, Any]] = {
             "ready_for_1c",
             "error_1c",
         ],
+    },
+    "rc_aliases": {
+        "items": copy.deepcopy(DEFAULT_RC_ALIASES),
     },
 }
 

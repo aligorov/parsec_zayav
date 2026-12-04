@@ -15,12 +15,15 @@ from app.schemas.addresses import (
     AddressSuggestOut,
     AddressTestRequest,
     AddressTestResponse,
+    RcAliasesPayload,
+    RcAliasItem,
 )
 from app.services.address.dadata_client import format_dadata_1c_address, suggest_addresses
 from app.services.address.engine import resolve_address, upsert_address_cache
 from app.services.address.fias_public_client import suggest_via_fias_public
 from app.services.address.preprocessor import preprocess_address
-from app.services.settings_service import get_setting_group, resolve_dadata_keys
+from app.services.address.rc_aliases import DEFAULT_RC_ALIASES, normalize_rc_aliases
+from app.services.settings_service import get_setting_group, resolve_dadata_keys, update_setting_group
 
 router = APIRouter(
     prefix="/addresses", tags=["Адреса ФИАС/ГАР"], dependencies=[Depends(get_current_ui_user)]
@@ -218,3 +221,44 @@ async def delete_cache_entry(entry_id: UUID, db: AsyncSession = Depends(get_db))
     await db.delete(entry)
     await db.commit()
     return {"status": "deleted"}
+
+
+@router.get(
+    "/rc-aliases",
+    response_model=RcAliasesPayload,
+    summary="Словарь алиасов РЦ и складов",
+    description="Возвращает текущий список сокращённых обозначений распределительных центров (РЦ), раскрываемых в полные адреса до обращения в ФИАС/DaData.",
+)
+async def get_rc_aliases(db: AsyncSession = Depends(get_db)) -> RcAliasesPayload:
+    cfg = await get_setting_group(db, "rc_aliases")
+    raw_items = cfg.get("items") if isinstance(cfg, dict) else None
+    normalized = normalize_rc_aliases(raw_items if isinstance(raw_items, list) else None)
+    return RcAliasesPayload(items=[RcAliasItem(**item) for item in normalized])
+
+
+@router.put(
+    "/rc-aliases",
+    response_model=RcAliasesPayload,
+    summary="Сохранить словарь алиасов РЦ",
+    description="Обновляет список алиасов РЦ и складов. Новые правила сразу начинают применяться при разборе входящих заявок и в песочнице адресов.",
+)
+async def save_rc_aliases(
+    payload: RcAliasesPayload, db: AsyncSession = Depends(get_db)
+) -> RcAliasesPayload:
+    normalized = normalize_rc_aliases([item.model_dump() for item in payload.items])
+    await update_setting_group(db, "rc_aliases", {"items": normalized})
+    await db.commit()
+    return RcAliasesPayload(items=[RcAliasItem(**item) for item in normalized])
+
+
+@router.post(
+    "/rc-aliases/reset",
+    response_model=RcAliasesPayload,
+    summary="Сбросить словарь алиасов РЦ к стандартному",
+    description="Восстанавливает встроенный список типовых распределительных центров (Лента, Перекрёсток, Яндекс Лавка, Магнит, Валищево, Шушары).",
+)
+async def reset_rc_aliases(db: AsyncSession = Depends(get_db)) -> RcAliasesPayload:
+    normalized = normalize_rc_aliases(DEFAULT_RC_ALIASES)
+    await update_setting_group(db, "rc_aliases", {"items": normalized})
+    await db.commit()
+    return RcAliasesPayload(items=[RcAliasItem(**item) for item in normalized])

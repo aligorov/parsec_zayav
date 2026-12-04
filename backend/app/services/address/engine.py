@@ -337,6 +337,9 @@ async def resolve_address(
     dadata_api_key, dadata_secret_key = await resolve_dadata_keys(db)
     dadata_auto_active = bool(dadata_api_key) and dadata_mode in ("clean_auto", "suggest_hybrid")
 
+    rc_cfg = await get_setting_group(db, "rc_aliases")
+    rc_aliases = rc_cfg.get("items") if isinstance(rc_cfg, dict) else None
+
     pre_raw = preprocess_address(raw_address)
     enriched = enrich_address_text(
         raw_address,
@@ -344,6 +347,7 @@ async def resolve_address(
         default_city_hint=default_city_hint,
         default_region_hint=default_region_hint,
         auto_enrich_city=auto_enrich_city,
+        rc_aliases=rc_aliases,
     )
     pre = preprocess_address(enriched.enriched_text or raw_address)
     merged_comment = _merge_comments(
