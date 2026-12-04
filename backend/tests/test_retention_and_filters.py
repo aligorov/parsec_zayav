@@ -464,3 +464,83 @@ async def test_create_use_and_revoke_bearer_tokens_in_settings(api_client: Async
     assert d_resp.status_code == 200
     assert (await api_client.get("/api/v1/orders", headers=bearer_hdrs)).status_code == 401
     assert (await api_client.get("/api/v1/1c/orders", headers=bearer_hdrs)).status_code == 401
+
+
+async def test_orders_list_and_items_after_seq_cursor(
+    api_client: AsyncClient,
+    db_session: AsyncSession,
+    tmp_path: Path,
+):
+    from app.models.order import Order as OrderModel
+
+    ui_headers = await _login_headers(api_client)
+    att = Attachment(
+        filename="cursor_test.xlsx",
+        detected_format="xlsx",
+        sha256="cursor" + "0" * 58,
+        file_size=128,
+        storage_path=str(tmp_path / "cursor_test.xlsx"),
+        source_type="manual",
+    )
+    db_session.add(att)
+    await db_session.flush()
+
+    created_orders = []
+    for seq, dep_dt in ((101, "02.12.2026"), (102, "25.11.2026"), (103, "05.12.2026")):
+        o = OrderModel(
+            attachment_id=att.id,
+            sync_seq=seq,
+            status="ready_for_1c",
+            order_number=f"CUR-{seq}",
+            order_date=dep_dt,
+            items=[
+                OrderItem(
+                    line_no=1,
+                    document_number=f"CUR-{seq}",
+                    departure_date=dep_dt,
+                    raw_address="г. Москва, ул. Тверская, д. 7",
+                    name=f"Груз {seq}",
+                )
+            ],
+        )
+        db_session.add(o)
+        created_orders.append(o)
+    await db_session.commit()
+
+    # 1. after_seq=0 + departure_date_from=01.12.2026 -> возвращает по sync_seq ASC [101, 103]
+    r1 = await api_client.get(
+        "/api/v1/orders?limit=1&departure_date_from=01.12.2026&after_seq=0",
+        headers=ui_headers,
+    )
+    assert r1.status_code == 200
+    assert [o["sync_seq"] for o in r1.json()] == [101]
+
+    # 2. after_seq=101 -> возвращает 103 (пропуская 102 с датой 25.11.2026)
+    r2 = await api_client.get(
+        "/api/v1/orders?limit=100&departure_date_from=01.12.2026&after_seq=101",
+        headers=ui_headers,
+    )
+    assert r2.status_code == 200
+    assert [o["sync_seq"] for o in r2.json()] == [103]
+
+    # 3. after_seq=4000 -> пусто, а не первые 100
+    r3 = await api_client.get(
+        "/api/v1/orders?limit=100&departure_date_from=01.12.2026&after_seq=4000",
+        headers=ui_headers,
+    )
+    assert r3.status_code == 200
+    assert r3.json() == []
+
+    # 4. То же для /api/v1/orders/items
+    ri = await api_client.get(
+        "/api/v1/orders/items?limit=100&departure_date_from=01.12.2026&after_seq=101",
+        headers=ui_headers,
+    )
+    assert ri.status_code == 200
+    assert [it["sync_seq"] for it in ri.json()] == [103]
+    ri_empty = await api_client.get(
+        "/api/v1/orders/items?limit=100&departure_date_from=01.12.2026&after_seq=4000",
+        headers=ui_headers,
+    )
+    assert ri_empty.status_code == 200
+    assert ri_empty.json() == []

@@ -411,15 +411,37 @@ async def export_bulk_canonical_csv(
     )
 
 
+def _build_filtered_orders_stmt(
+    *,
+    status_filter: str | None,
+    is_duplicate: bool | None,
+    after_seq: int | None,
+):
+    stmt = select(Order).options(selectinload(Order.items))
+    if after_seq is not None:
+        stmt = stmt.where(Order.sync_seq > after_seq).order_by(Order.sync_seq.asc())
+    else:
+        stmt = stmt.order_by(Order.created_at.desc())
+
+    if status_filter == "duplicate":
+        stmt = stmt.where(Order.is_duplicate.is_(True))
+    elif status_filter:
+        stmt = stmt.where(Order.status == status_filter)
+    if is_duplicate is not None:
+        stmt = stmt.where(Order.is_duplicate.is_(is_duplicate))
+    return stmt
+
+
 @router.get(
     "/items",
     response_model=list[FlatOrderItemOut],
     summary="Построчный список рейсов/заявок из таблиц с фильтрами",
     description=(
         "Возвращает табличные строки (`order_items`) всех загруженных файлов в плоском виде (1 запись = 1 строка таблицы, "
-        "удобно для многострочных Excel/PDF вроде 607-строчных файлов) с фильтрацией по ИНН, дате отгрузки, адресам, GUID и пагинацией.\n\n"
+        "удобно для многострочных Excel/PDF вроде 607-строчных файлов) с фильтрацией по ИНН, дате отгрузки, адресам, GUID, курсору `after_seq` и пагинацией.\n\n"
         "**Примеры запросов:**\n"
         "- Первые 50 строк: `/api/v1/orders/items?limit=50&offset=0`\n"
+        "- По курсору `sync_seq`: `/api/v1/orders/items?after_seq=100&limit=100`\n"
         "- По дате отгрузки: `/api/v1/orders/items?departure_date=01.12.2025&limit=50`\n"
         "- По периоду отгрузки: `/api/v1/orders/items?departure_date_from=01.12.2025&departure_date_to=31.12.2025`\n"
         "- По адресу доставки: `/api/v1/orders/items?dest_address=Шушары`\n"
@@ -430,21 +452,32 @@ async def list_order_items(
     status_filter: str | None = Query(
         default=None,
         alias="status",
-        description="Статус документа (`needs_review`, `ready_for_1c`, `synced_to_1c`, `error_1c`)",
+        description="Статус документа (`needs_review`, `ready_for_1c`, `synced_to_1c`, `error_1c`, `rejected`, `duplicate`)",
         openapi_examples={
             "none": {"summary": "Все статусы", "value": ""},
             "needs_review": {"summary": "На проверке", "value": "needs_review"},
             "ready_for_1c": {"summary": "Готовы для 1С", "value": "ready_for_1c"},
         },
     ),
+    is_duplicate: bool | None = Query(
+        default=None,
+        description="Фильтр по признаку дубля (`true` — только дубли, `false` — без дублей)",
+    ),
+    after_seq: int | None = Query(
+        default=None,
+        ge=0,
+        description="Монотонный курсор `sync_seq`: если задан, возвращает строки заявок с `sync_seq > after_seq` по возрастанию `sync_seq`",
+    ),
     filters: OrderFilterParams = Depends(_filter_params),
     limit: int = Query(default=50, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
     db: AsyncSession = Depends(get_db),
 ) -> list[FlatOrderItemOut]:
-    stmt = select(Order).options(selectinload(Order.items)).order_by(Order.created_at.desc())
-    if status_filter:
-        stmt = stmt.where(Order.status == status_filter)
+    stmt = _build_filtered_orders_stmt(
+        status_filter=status_filter,
+        is_duplicate=is_duplicate,
+        after_seq=after_seq,
+    )
     orders = await query_orders_with_filters(db, stmt, filters, offset=0, limit=500)
     flat_items: list[FlatOrderItemOut] = []
     for o in orders:
@@ -467,12 +500,13 @@ async def list_order_items(
     response_model=list[OrderSummaryOut],
     summary="Список заявок (документов) с фильтрами",
     description=(
-        "Возвращает список загруженных заявок (документов) с фильтрацией по статусу, ИНН, дате отгрузки, адресам и GUID.\n\n"
+        "Возвращает список загруженных заявок (документов) с фильтрацией по статусу, ИНН, дате отгрузки, адресам, GUID и курсору `after_seq`.\n\n"
         "> **Важно:** 1 элемент ответа = 1 загруженный файл/документ (поле `items_count` показывает число подходящих строк внутри файла; "
-        "получить строки таблицы плоским списком можно через `GET /api/v1/orders/items?limit=50&offset=0`, а целиком по документу — в `GET /api/v1/orders/{order_id}` и `GET /api/v1/1c/orders`). "
+        "получить строки таблицы плоским списком можно через `GET /api/v1/orders/items?limit=50&offset=0`, а для регламентного забора в 1С — `GET /api/v1/1c/orders`). "
         "Состояние очереди задач и карантина см. в `GET /api/v1/orders/stats`.\n\n"
         "**Примеры запросов с фильтрами:**\n"
-        "- Все документы (по умолчанию): `/api/v1/orders?limit=50&offset=0`\n"
+        "- Все документы (по умолчанию, новые сверху): `/api/v1/orders?limit=50&offset=0`\n"
+        "- Инкрементально по курсору `sync_seq`: `/api/v1/orders?limit=100&departure_date_from=01.12.2026&after_seq=0`\n"
         "- Построчный список всех строк (для многострочных Excel): `/api/v1/orders/items?limit=50&offset=0`\n"
         "- По статусу: `/api/v1/orders?status=needs_review` или `/api/v1/orders?status=ready_for_1c`\n"
         "- По ИНН заказчика: `/api/v1/orders?inn=7718980630`\n"
@@ -501,18 +535,21 @@ async def list_orders(
         default=None,
         description="Фильтр по признаку дубля (`true` — только дубли, `false` — без дублей)",
     ),
+    after_seq: int | None = Query(
+        default=None,
+        ge=0,
+        description="Монотонный курсор `sync_seq`: если задан, возвращает заявки с `sync_seq > after_seq` по возрастанию `sync_seq`",
+    ),
     filters: OrderFilterParams = Depends(_filter_params),
-    limit: int = Query(default=50, ge=1, le=200),
+    limit: int = Query(default=50, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
     db: AsyncSession = Depends(get_db),
 ) -> list[OrderSummaryOut]:
-    stmt = select(Order).options(selectinload(Order.items)).order_by(Order.created_at.desc())
-    if status_filter == "duplicate":
-        stmt = stmt.where(Order.is_duplicate.is_(True))
-    elif status_filter:
-        stmt = stmt.where(Order.status == status_filter)
-    if is_duplicate is not None:
-        stmt = stmt.where(Order.is_duplicate.is_(is_duplicate))
+    stmt = _build_filtered_orders_stmt(
+        status_filter=status_filter,
+        is_duplicate=is_duplicate,
+        after_seq=after_seq,
+    )
     rows = await query_orders_with_filters(db, stmt, filters, offset=offset, limit=limit)
     return [_order_to_summary(o, len(filter_order_items(o, filters))) for o in rows]
 
